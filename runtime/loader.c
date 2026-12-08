@@ -893,6 +893,21 @@ void pe2_init(int argc, char **argv) {
         char rf[1200], line[1024] = ""; snprintf(rf, sizeof rf, "%.*s/Resources/daisy-root", (int)(el - 6), exe_dir);
         FILE *rfp = fopen(rf, "r"); if (rfp) { if (!fgets(line, sizeof line, rfp)) line[0] = 0; fclose(rfp); }
         line[strcspn(line, "\n")] = 0;
+        /* An app copied to another Mac (or another user) finds no folder at the path it was built with: it exited at
+           once, silently. The same place under this user's home is tried, and an app that carries the program's files
+           (Contents/Resources/game) puts them there on its first launch, so saves stay writable and the app unchanged. */
+        if (line[0] && access(line, F_OK)) {
+            const char *home = getenv("HOME"), *rel = strstr(line, "/Library/Application Support/");
+            char alt[1200] = "", game[1200], data[1300];
+            if (home && rel) snprintf(alt, sizeof alt, "%s%s", home, rel);
+            snprintf(game, sizeof game, "%.*s/Resources/game", (int)(el - 6), exe_dir);
+            if (alt[0] && access(alt, F_OK) && !access(game, F_OK) && !strchr(alt, '\'') && !strchr(game, '\'')) {
+                snprintf(data, sizeof data, "/bin/mkdir -p '%s' && /usr/bin/ditto '%s' '%s/data'", alt, game, alt);
+                fprintf(stderr, "pe2: first launch on this Mac: copying the program's files to %s\n", alt);
+                if (system(data)) fprintf(stderr, "pe2: could not copy the program's files to %s\n", alt);
+            }
+            if (alt[0] && !access(alt, F_OK)) snprintf(line, sizeof line, "%s", alt);
+        }
         if (line[0]) { free(exe_dir); exe_dir = strdup(line); }
         else { exe_dir[el - 15] = 0; char *b = strrchr(exe_dir, '/'); if (b) *b = 0; else strcpy(exe_dir, "."); }
     }
