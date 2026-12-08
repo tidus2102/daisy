@@ -329,7 +329,9 @@ else   # 32-bit: the program and its libraries are rewritten and linked with the
            { print > lf; fflush(lf) }'
     rc=${PIPESTATUS[0]}; if [ "$rc" -gt 128 ]; then echo "the converter was stopped by signal $((rc - 128)) (out of memory, or a crash)" >> "$B/build.log"; elif [ "$rc" -ne 0 ]; then echo "the converter stopped with error code $rc" >> "$B/build.log"; fi
     x=$(printf '%s' "${exe%.*}" | tr 'A-Z' 'a-z')
-    if [ -x "$O32/$x" ]; then
+    # $O32 is the cache kept between conversions: after a failed link it still holds the last build's program, which
+    # was installed as if the build had worked (a runtime that did not compile left the old app, reported as DONE)
+    if [ "$rc" -eq 0 ] && [ -x "$O32/$x" ]; then
         mkdir -p "$B/$n.app/Contents/MacOS"; cp "$O32/$x" "$B/$n.app/Contents/MacOS/$n"
         printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
         mkdir -p "$B/$n.app/Contents/Resources"
