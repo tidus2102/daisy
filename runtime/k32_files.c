@@ -283,9 +283,13 @@ NATIVE(kernel32, GetDiskFreeSpaceA, 5) {
     *(uint32_t *)P(a[1]) = 8; *(uint32_t *)P(a[2]) = 512; *(uint32_t *)P(a[3]) = clusters; *(uint32_t *)P(a[4]) = clusters * 2;
     return 1;
 }
-NATIVE(kernel32, GetDriveTypeA, 1) { return 3; }
-NATIVE(kernel32, GetDriveTypeW, 1) { return 3; }
-NATIVE(kernel32, GetLogicalDrives, 0) { return 4; }
+/* C: is a fixed disk and D: a CD-ROM drive, as on most Windows PCs (D: is <root>/drive_d, like any other letter).
+   Games of the CD era scan A: to Z: for a CD-ROM drive and stop when there is none: Road Rash (its no-CD copy only
+   needs the drive to exist) said "Could not find any CD-ROM drive". */
+static uint32_t drive_type(uint32_t c) { return (c | 0x20) == 'd' ? 5 : 3; }
+NATIVE(kernel32, GetDriveTypeA, 1) { const char *r = a[0] ? P(a[0]) : 0; return r && isalpha((unsigned char)r[0]) && r[1] == ':' ? drive_type((uint8_t)r[0]) : 3; }
+NATIVE(kernel32, GetDriveTypeW, 1) { const uint16_t *r = a[0] ? P(a[0]) : 0; return r && r[0] < 128 && isalpha(r[0]) && r[1] == ':' ? drive_type(r[0]) : 3; }
+NATIVE(kernel32, GetLogicalDrives, 0) { return 4 | 8; }
 NATIVE(kernel32, GetVolumeInformationA, 8) {
     if (a[1]) strcpy(P(a[1]), "MAC"); if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
     if (a[4]) *(uint32_t *)P(a[4]) = 255; if (a[5]) *(uint32_t *)P(a[5]) = 0x3; if (a[6]) strcpy(P(a[6]), "NTFS");
