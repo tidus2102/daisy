@@ -38,6 +38,11 @@ static int font_path(const char *w, char *o, int n) { return w64_hpath(w, o, n) 
 extern int w64_plugin_mode;
 G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !w64_plugin_mode) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
 G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
+/* The ANSI call is the one 1990s games make, and they draw their text with GDI, never Uniscribe: their font file is
+   registered. Road Rash ships its Futura faces as TEXT/FUT?.DLL (TrueType files under another name) and stopped with
+   "Font Warning" when it was told no. */
+G(AddFontResourceA, int, const char *f) { char h[2048]; return f && (uintptr_t)f >= 0x10000 && font_path(f, h, sizeof h) && add_font_file(h); }
+G(RemoveFontResourceA, int, const char *f) { (void)f; return 1; }   /* it stays registered: drawn text may still use it */
 G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)); }
 G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return mkfont(v[0], v[4], l[20], f); }
 G(CreateFontW, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const uint16_t *f) { return mkfont(h, wt, it != 0, f); }
