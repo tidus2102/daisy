@@ -183,6 +183,12 @@ class PE:
         # push ebx / push ebp / push esi / push edi / push 0 reads "SUVWj" and a NUL, and Alien Swarm's material
         # system called a skipped method through its vtable and stopped
         if o is not None and o >= 3 and (self.b[o - 1] in (0xcc, 0x90) or self.b[o - 1] == 0xc3 or self.b[o - 3] == 0xc2): return False
+        # the same after a switch's jump table, which MSVC places between the function's last ret and the next function:
+        # the dword before the start is a pointer into code (relocated, when the module has relocations). Mega Man X4's
+        # virtual method at 0x402ce0 (push esi / push edi / push 20h / push 0 reads "VWj j" and a NUL) was skipped, and
+        # the program stopped on "indirect branch to 0x402ce0, which has no rewritten code"
+        prev = self.u32(rva - 4) if o is not None and o >= 4 and not rva & 3 else None
+        if prev is not None and self.is_exec(prev - self.base) and (not self.relocs or rva - 4 in self.relocs): return False
         if o is not None and not rva & 3:
             # a plain C string constant (PAnsiChar / PWideChar literal), 4-aligned, printable, NUL-terminated
             k = 0
