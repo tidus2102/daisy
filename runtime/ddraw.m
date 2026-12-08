@@ -26,6 +26,7 @@ uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void *com_new(uint32_t vtbl, uint32_t size);
 #ifdef PE2_GUI32
 NSView *w64_view(void *h);
+void w64_game_frame(void *h);
 static NSView *hwnd_view(uint32_t h) { return w64_view((void *)(uintptr_t)h); }
 #else
 NSView *pe2_hwnd_view(uint32_t h);
@@ -357,6 +358,9 @@ NATIVE(ddimpl, Initialize, 2) { return DD_OK; }
 NATIVE(ddimpl, RestoreDisplayMode, 1) { return DD_OK; }
 NATIVE(ddimpl, SetCooperativeLevel, 3) {
     dddev *d = IMPL(a[0]); d->hwnd = a[1]; d->coop = a[2];
+#ifdef PE2_GUI32
+    if ((a[2] & 0x11) && a[1]) w64_game_frame(P(a[1]));   /* exclusive fullscreen on a small popup: a movable window */
+#endif
     TR("cooperative level %#x on window %#x\n", a[2], a[1]); return DD_OK;
 }
 static uint32_t set_mode(dddev *d, int w, int h, int bpp) {

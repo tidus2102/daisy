@@ -12,6 +12,22 @@ static w64win *top(w64win *w) { while (w->parent) w = w->parent; return w; }
 void *w64_top(void *w) { return top(w); }
 void w64_client_size(void *p, int *a, int *b) { w64win *w = p; *a = w->rw; *b = w->rh; }
 NSView *w64_view(void *h) { w64win *w = W(h); return w && w->win ? w->win.contentView : nil; }
+/* A game that takes DirectDraw's exclusive fullscreen mode on a small popup (Road Rash: WS_POPUP | WS_EX_TOPMOST,
+   640 x 480) is shown in a window, not on the whole screen; borderless, it could not be moved and floated above every
+   other window. It gets a title bar instead, at the same content size (the program's coordinates stay one to one),
+   at the normal window level. A popup about as large as the screen stays as it is. */
+void w64_game_frame(void *h) {
+    w64win *w = W(h); if (!w || !w->win || w->parent || w->owner) return;
+    on_main(^{ @autoreleasepool {
+        if (w->win.styleMask != NSWindowStyleMaskBorderless) return;
+        NSRect c = [w->win contentRectForFrameRect:w->win.frame], sf = [NSScreen mainScreen].frame;
+        if (c.size.width >= sf.size.width * 0.9 || c.size.height >= sf.size.height * 0.9) return;
+        w->gframe = 1; w->win.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+        [w->win setContentSize:c.size]; w->win.level = NSNormalWindowLevel;
+        if (!w->win.title.length) w->win.title = NSProcessInfo.processInfo.processName;
+        [w->win center];
+    } });
+}
 struct gdc; NSView *w64_dc_view(void *dc);   /* the window a device context draws on (OpenGL: w64/wgl.m) */
 #define SBW 16
 static void inset(w64win *w, int *l, int *t, int *r, int *b) { int e = 0; if (w->parent) { if (w->ex & 0x200) e = 2; else if (w->style & 0x800000) e = 1; } *l = *t = *r = *b = e; if (w->sbon[1] && (w->style & 0x200000)) *r += SBW; if (w->sbon[0] && (w->style & 0x100000)) *b += SBW; }

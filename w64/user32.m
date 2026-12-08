@@ -9,7 +9,7 @@
 typedef WINAPI64 int64_t (*wndproc)(void *, uint32_t, uint64_t, int64_t);
 typedef struct { void *h; uint32_t m, pad; uint64_t w; int64_t l; uint32_t t; int32_t x, y; } msg64;
 typedef struct { int min, max, page, pos, track, drag; } sbar; struct gobj; struct gdc;
-typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold; } w64win;
+typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold; int gframe; /* given a title bar by w64_game_frame */ } w64win;
 #define NWIN 8192
 #include <wctype.h>
 #include <ctype.h>
@@ -44,7 +44,13 @@ static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!w ||
 @end
 @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
 @implementation W64Del
-- (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
+- (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0);
+    /* a game's window that had no close button on Windows (w64_game_frame): told to close mid-race, Road Rash let
+       its window go and played on without it, so the app hid and never quit. A program still running with its
+       window gone a moment later is ended; one that keeps its window open (a question first) is left to answer. */
+    if (w->gframe) { NSWindow *nw = w->win; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!nw.isVisible && !nw.isMiniaturized) { fprintf(stderr, "w64: the program closed its window and kept running; it is ended\n"); fflush(stderr); _exit(0); } }); }
+    return NO; }
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
 - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
@@ -75,10 +81,17 @@ static void autoclick(void) { static const char *c; static int init; static doub
    game: switching away (Cmd-Tab, a click on another app) or holding Command gives the pointer back, and a click in the
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+/* A program's hidden cursor (ShowCursor(FALSE)) is hidden over its window's picture only: a game shown in a window
+   (w64_game_frame) hid the pointer over its title bar and the whole desktop, so it could not be moved or closed.
+   A pointer the game holds (ClipCursor) stays hidden wherever it is. Main thread; checked with every event batch. */
+static void cursor_track(int own) {
+    int in = g_clip; if (!in) { NSWindow *kw = NSApp.keyWindow; if (kw && of(kw)) in = NSPointInRect([NSEvent mouseLocation], [kw contentRectForFrameRect:kw.frame]); }
+    int hide = own && g_hide && in; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+}
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
     CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
-    int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+    cursor_track(own);
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -86,7 +99,7 @@ static void mouse_watch(void) {   /* main thread, once */
     [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
 }
 static void events(int wait) {
-    @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:0.5] : nil;
+    @autoreleasepool { autoclick(); mouse_watch(); cursor_track(g_owned); NSEvent *e; NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:0.5] : nil;
     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w) w = g_focus; int fwd = 1;
         if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
             switch (e.type) {
