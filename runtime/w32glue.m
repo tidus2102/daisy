@@ -604,7 +604,9 @@ extern uint32_t pe2_exe_base;
 uint8_t *w64_teb(void) { return pe2_teb; }
 
 uint64_t w32_invoke(w32_desc *d, uint32_t *a) {
-    if (!g_mainmod.base) g_mainmod.base = pe2_exe_base;
+    /* the layer reads the exe's resources through this base when a program passes a null module (LoadStringA(0, ...):
+       Road Rash), so it is a host pointer: on arm64 guest memory is the window at pe2_mem, not the low 4 GB */
+    if (!g_mainmod.base) g_mainmod.base = (uint64_t)(uintptr_t)P(pe2_exe_base);
     const struct w32_conv *c = d->conv; uint64_t x[16] = {0}; int s = 0, need = 0;
     for (int i = 0; i < c->np; i++) {
         uint32_t v = a[s++];
