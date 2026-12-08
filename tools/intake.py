@@ -32,6 +32,8 @@ def unpack(f, d, depth=0):
             # read, whatever its size: TMNF's inner installer is far larger than the 64 MB this used to stop at, so
             # it was never unpacked and the outer setup program was converted and run instead
             elif g.lower().endswith('.exe') and inno_head(g): unpack(g, g + '_x', depth + 1)
+def ci(p):   # a pattern whose extension matches in any case: glob is case-sensitive, and 1990s games ship ROADRASH.EXE
+    h, _, x = p.rpartition('.'); return h + '.' + ''.join('[%s%s]' % (c.lower(), c.upper()) if c.isalpha() else c for c in x)
 def pe(f):
     try:
         with open(f, 'rb') as h: b = h.read(4096)
@@ -52,7 +54,7 @@ def gui(f):
 def norm(s): return re.sub(r'[^a-z0-9]', '', s.lower())
 def exes(d):
     r = []; root = norm(os.path.basename(os.path.normpath(d)))
-    for g in glob.glob(d + '/**/*.exe', recursive=True):
+    for g in glob.glob(ci(d + '/**/*.exe'), recursive=True):
         n = os.path.basename(g).lower(); b = pe(g)
         if not b or any(k in n for k in SKIP) or n[:-4] in TOOLS: continue
         # installers of Windows parts that Steam and other stores keep beside a game (.NET, Visual C++, DirectX)
@@ -106,7 +108,7 @@ if os.path.exists(f + '/UnityPlayer.dll') and not os.path.exists(f + '/GameAssem
 # core textures ... run AssaultCube from the parent of the bin directory"). That folder becomes the game's, so its
 # data comes along and is the working folder; build.py finds the program below it by name.
 if b == 32:
-    for bat in sorted(glob.glob(out + '/*.bat') + glob.glob(out + '/*.cmd') + glob.glob(out + '/*/*.bat') + glob.glob(out + '/*/*.cmd')):
+    for bat in sorted(glob.glob(ci(out + '/*.bat')) + glob.glob(ci(out + '/*.cmd')) + glob.glob(ci(out + '/*/*.bat')) + glob.glob(ci(out + '/*/*.cmd'))):
         r0 = os.path.dirname(bat); rel = os.path.relpath(g, r0)
         if rel.startswith('..') or os.sep not in rel: continue
         try: txt = open(bat, 'rb').read(65536).decode('latin-1').lower().replace('/', '\\')
@@ -136,10 +138,10 @@ def pe_imports(x):
     except Exception: return []
 DXRE = re.compile(r'(d3dx9_\d+|d3dx10_\d+|d3dx11_\d+|d3dcompiler_\d+|xinput1_\d|x3daudio1_\d|xaudio2_\d|xactengine\d_\d)\.dll$')
 have = {x.lower() for x in os.listdir(f)}
-want = {d for x in [g] + glob.glob(f + '/*.dll') for d in pe_imports(x) if DXRE.match(d) and d not in have}
+want = {d for x in [g] + glob.glob(ci(f + '/*.dll')) for d in pe_imports(x) if DXRE.match(d) and d not in have}
 if want and shutil.which('7zz'):
     cpu = 'x86' if b == 32 else 'x64'
-    cabs = [c for c in glob.glob(out + '/**/*.cab', recursive=True) if c.lower().endswith('_' + cpu + '.cab')]
+    cabs = [c for c in glob.glob(ci(out + '/**/*.cab'), recursive=True) if c.lower().endswith('_' + cpu + '.cab')]
     for d in sorted(want):
         for c in cabs:
             if d[:-4] in os.path.basename(c).lower() and subprocess.run(['7zz', 'e', '-y', '-ssc-', '-o' + f, c, d], capture_output=True).returncode == 0 \
