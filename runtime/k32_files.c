@@ -126,6 +126,38 @@ static uint32_t create_file(const char *wp, uint32_t access, uint32_t disp, uint
     return h_new(H_FILE, f);
 }
 NATIVE(kernel32, CreateFileA, 7) { return create_file(P(a[0]), a[1], a[4], a[5]); }
+/* The 16-bit era file functions (HFILE: the same handles, -1 = HFILE_ERROR). Mega Man X4 loads its sound effects
+   with OpenFile/_hread and its key settings with _lopen/_lread; they returned 0 and nothing was read. */
+static int64_t rw_all(int fd, void *buf, uint32_t n, int64_t at, int wr);
+static uint32_t of_access(uint32_t mode) { return (mode & 3) == 1 ? 0x40000000u : (mode & 3) == 2 ? 0xC0000000u : 0x80000000u; }
+NATIVE(kernel32, _lopen, 2) { uint32_t h = create_file(P(a[0]), of_access(a[1]), 3, 0); return h ? h : 0xffffffff; }
+NATIVE(kernel32, _lcreat, 2) { uint32_t h = create_file(P(a[0]), 0xC0000000u, 2, 0); return h ? h : 0xffffffff; }
+NATIVE(kernel32, _lclose, 1) { file_close(a[0]); return h_close(a[0]) ? 0 : 0xffffffff; }
+static uint32_t l_rw(uint32_t h, uint32_t buf, uint32_t n, int wr) {
+    fobj *f = h_get(h, H_FILE); if (!f) return 0xffffffff;
+    int64_t r = rw_all(f->fd, P(buf), n, -1, wr); return r < 0 ? 0xffffffff : (uint32_t)r;
+}
+NATIVE(kernel32, _lread, 3) { return l_rw(a[0], a[1], a[2], 0); }
+NATIVE(kernel32, _hread, 3) { return l_rw(a[0], a[1], a[2], 0); }
+NATIVE(kernel32, _lwrite, 3) { return l_rw(a[0], a[1], a[2], 1); }
+NATIVE(kernel32, _hwrite, 3) { return l_rw(a[0], a[1], a[2], 1); }
+NATIVE(kernel32, _llseek, 3) {
+    fobj *f = h_get(a[0], H_FILE); if (!f) return 0xffffffff;
+    off_t r = lseek(f->fd, (int32_t)a[1], a[2] == 0 ? SEEK_SET : a[2] == 1 ? SEEK_CUR : SEEK_END);
+    return r < 0 ? 0xffffffff : (uint32_t)r;
+}
+/* OpenFile(name, OFSTRUCT *, style): OF_READ/WRITE/READWRITE in the low bits, OF_CREATE 0x1000, OF_EXIST 0x4000,
+   OF_DELETE 0x200, OF_PARSE 0x100. OFSTRUCT: cBytes, fFixedDisk, nErrCode, 4 reserved bytes, szPathName[128]. */
+NATIVE(kernel32, OpenFile, 3) {
+    const char *nm = P(a[0]); uint8_t *of = a[1] ? P(a[1]) : 0; uint32_t st = a[2];
+    if (of) { memset(of, 0, 136); of[0] = 136; of[1] = 1; snprintf((char *)of + 8, 128, "%s", nm); }
+    if (st & 0x100) return 0;                                       /* OF_PARSE: the name only */
+    if (st & 0x200) { char *h = win2host(nm); int r = unlink(h); free(h); if (r && of) *(uint16_t *)(of + 2) = 2; return r ? 0xffffffff : 1; }
+    uint32_t h = create_file(nm, of_access(st), (st & 0x1000) ? 2 : 3, 0);
+    if (!h || h == 0xffffffff) { if (of) *(uint16_t *)(of + 2) = 2; return 0xffffffff; }   /* ERROR_FILE_NOT_FOUND */
+    if (st & 0x4000) { file_close(h); h_close(h); return 1; }       /* OF_EXIST: opened and closed again */
+    return h;
+}
 NATIVE(kernel32, CreateFileW, 7) { char *p = w2u(P(a[0])); uint32_t r = create_file(p, a[1], a[4], a[5]); free(p); return r; }
 /* Reads and writes, plain or overlapped. An OVERLAPPED call is done at once at the offset it names (Windows allows
    a file request to complete synchronously): the count goes in InternalHigh, Internal = STATUS_SUCCESS, its event is
