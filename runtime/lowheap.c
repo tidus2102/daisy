@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -95,12 +96,47 @@ uint32_t pages_alloc(uint32_t size) {
     pthread_mutex_unlock(&g_lock);
     return a;   /* fresh from the reservation or zeroed on free, so always zero */
 }
+/* Pages starting and ending on a host page (16 KB on Apple silicon), for memory the kernel maps over: a file view.
+   A view at a 4 KB start had its mapping run on to the 16 KB edge, over the next allocation's pages, which then
+   were file pages past the file's end: Mega Man X4's next GlobalAlloc stopped on SIGBUS in lo_alloc. */
+uint32_t pages_alloc_host(uint32_t size) {
+    uint32_t hp = (uint32_t)getpagesize();
+    if (!size || size > MAX_ALLOC) return 0;
+    size = (size + hp - 1) & ~(hp - 1);
+    pthread_mutex_lock(&g_lock);
+    if (!g_free) reserve_region();
+    uint32_t got = 0;
+    for (uint32_t i = 0; i < g_nfree && !got; i++) {
+        range r = g_free[i]; uint32_t s = (r.start + hp - 1) & ~(hp - 1);
+        if (s < r.start || s - r.start > r.len || r.len - (s - r.start) < size) continue;
+        uint32_t head = s - r.start, tail = r.len - head - size;
+        if (head && tail) {                          /* one free range becomes two */
+            if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof(range) * g_capfree); }
+            memmove(g_free + i + 2, g_free + i + 1, (g_nfree - i - 1) * sizeof(range)); g_nfree++;
+            g_free[i] = (range){r.start, head}; g_free[i + 1] = (range){s + size, tail};
+        } else if (head) g_free[i] = (range){r.start, head};
+        else if (tail) g_free[i] = (range){s + size, tail};
+        else { memmove(g_free + i, g_free + i + 1, (g_nfree - i - 1) * sizeof(range)); g_nfree--; }
+        got = s;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return got;
+}
+/* Zero [addr, addr + size) of the low heap. Whole host pages are replaced with fresh zero pages; the part of a host
+   page the range shares with a neighbour is cleared by hand: an mmap there would take the neighbour's bytes too
+   (Apple silicon's 16 KB pages under the heap's 4 KB ones), or fail and leave the old contents. */
+void pages_zero(uint32_t addr, uint32_t size) {
+    uint32_t hp = (uint32_t)getpagesize(), lo = (addr + hp - 1) & ~(hp - 1), hi = (addr + size) & ~(hp - 1);
+    if (lo >= hi) { memset(P(addr), 0, size); return; }
+    if (lo > addr) memset(P(addr), 0, lo - addr);
+    mmap(P(lo), hi - lo, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (addr + size > hi) memset(P(hi), 0, addr + size - hi);
+}
 
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
-    /* zero by remapping, so the next pages_alloc hands out zeroed memory */
-    mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pages_zero(addr, size);   /* so the next pages_alloc hands out zeroed memory */
     pthread_mutex_lock(&g_lock);
     uint32_t i = 0;
     while (i < g_nfree && g_free[i].start < addr) i++;

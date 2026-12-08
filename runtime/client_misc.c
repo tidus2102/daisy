@@ -101,7 +101,18 @@ COM(IDirectInput8A, Initialize, 3) { return 0; }
 COM(IDirectInput8A, FindDevice, 4) { return 0x80040154; }                     /* DIERR_DEVICENOTREG */
 COM(IDirectInput8A, EnumDevicesBySemantics, 6) { return 0; }                  /* no devices */
 COM(IDirectInput8A, ConfigureDevices, 5) { return 0x80004001; }
-COM(IDirectInputDevice8A, QueryInterface, 3) { return 0x80004002; }
+/* The device's own newer interfaces are the same object: IDirectInputDevice(A/W), 2, 7 and 8 share their first slots
+   in order, and this vtable is the 8 layout. Mega Man X4 asks its keyboard for IDirectInputDevice2A and keeps the
+   keyboard only when it gets it; refused, it read no keys at all. */
+COM(IDirectInputDevice8A, QueryInterface, 3) {
+    const uint32_t *g = a[1] ? P(a[1]) : 0; if (!a[2]) return 0x80004003;
+    static const uint32_t ok[] = {0x5944E680, 0x5944E681, 0x5944E682, 0x5944E683, 0x57D7C6BC, 0x57D7C6BD, 0x54D41080, 0x54D41081};
+    int yes = g && !g[0] && !g[1] && g[2] == 0xC0 && g[3] == 0x46000000;   /* IUnknown */
+    for (size_t i = 0; g && !yes && i < sizeof ok / sizeof *ok; i++) yes = g[0] == ok[i];
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput device QueryInterface %08x -> %s\n", g ? g[0] : 0, yes ? "same object" : "no");
+    if (!yes) { *(uint32_t *)P(a[2]) = 0; return 0x80004002; }
+    ((uint32_t *)P(a[0]))[1]++; *(uint32_t *)P(a[2]) = a[0]; return 0;
+}
 COM(IDirectInputDevice8A, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
 COM(IDirectInputDevice8A, Release, 1) { didev *d = P(a[0]); uint32_t r = --d->ref;
     if (!r && d->acquired) { d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0); }   /* only the last reference lets go of the mouse */

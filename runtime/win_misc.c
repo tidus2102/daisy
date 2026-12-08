@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 
 /* ---------------- registry: flat store "KEY\tNAME\tTYPE\tDATA" persisted in $PE2_ROOT/registry.txt ---------------- */
@@ -22,10 +23,113 @@ static regval g_rv[4096]; static uint32_t g_nrv; static char *g_keys[4096]; stat
 static pthread_mutex_t g_rl = PTHREAD_MUTEX_INITIALIZER; static int g_rloaded;
 static char *lower_dup(const char *s) { char *d = strdup(s); for (char *p = d; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; return d; }
 static void key_add(const char *k) { for (uint32_t i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) return; if (g_nkeys < 4096) g_keys[g_nkeys++] = strdup(k); }
+/* ---- .reg files: a game that ships its settings as a .reg file (Mega Man X4's KHAN.reg: screen mode and the key
+   bindings) has its installer import it on Windows. Without it the game read no key bindings, so no key did anything. */
+static void reg_put(const char *key, const char *name, uint32_t type, const uint8_t *data, uint32_t len) {
+    char *lk = lower_dup(key), *ln = lower_dup(name);
+    for (char *q = lk; (q = strchr(q, '\\')); q++) { *q = 0; key_add(lk); *q = '\\'; }
+    key_add(lk);
+    regval *v = 0;
+    for (uint32_t i = 0; i < g_nrv; i++) if (!strcmp(g_rv[i].key, lk) && !strcmp(g_rv[i].name, ln)) { v = &g_rv[i]; free(v->key); free(v->name); free(v->data); break; }
+    if (!v) { if (g_nrv >= 4096) { free(lk); free(ln); return; } v = &g_rv[g_nrv++]; }
+    v->key = lk; v->name = ln; v->type = type; v->len = len; v->data = malloc(len + 1); memcpy(v->data, data, len); v->data[len] = 0;
+}
+/* the file as UTF-8 text: UTF-16LE (REGEDIT5, with its byte order mark) or ANSI (REGEDIT4) */
+static char *reg_text(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) return 0;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > (1 << 22)) { fclose(f); return 0; }
+    uint8_t *b = malloc((size_t)n + 2); size_t got = fread(b, 1, (size_t)n, f); fclose(f); b[got] = b[got + 1] = 0;
+    char *t = malloc(got * 2 + 1), *o = t;
+    if (got >= 2 && b[0] == 0xff && b[1] == 0xfe) {
+        for (size_t i = 2; i + 1 < got; i += 2) { uint32_t c = b[i] | b[i + 1] << 8;   /* .reg files hold Latin text */
+            if (c < 0x80) *o++ = (char)c; else if (c < 0x800) { *o++ = (char)(0xc0 | c >> 6); *o++ = (char)(0x80 | (c & 63)); } else *o++ = '?'; }
+    } else { memcpy(t, b, got); o = t + got; }
+    *o = 0; free(b); return t;
+}
+static const char *reg_root(const char *k, size_t *skip) {
+    static const struct { const char *in, *out; } m[] = {{"HKEY_CURRENT_USER", "hkey_current_user"}, {"HKCU", "hkey_current_user"},
+        {"HKEY_LOCAL_MACHINE", "hkey_local_machine"}, {"HKLM", "hkey_local_machine"}, {"HKEY_CLASSES_ROOT", "hkey_classes_root"},
+        {"HKCR", "hkey_classes_root"}, {"HKEY_USERS", "hkey_users"}, {"HKU", "hkey_users"}};
+    for (size_t i = 0; i < sizeof m / sizeof *m; i++) { size_t l = strlen(m[i].in);
+        if (!strncasecmp(k, m[i].in, l) && (k[l] == '\\' || !k[l])) { *skip = l; return m[i].out; } }
+    return 0;
+}
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static int reg_import(const char *path) {
+    char *t = reg_text(path); if (!t) return 0;
+    if (strncmp(t, "REGEDIT4", 8) && strncmp(t, "Windows Registry Editor", 23)) { free(t); return 0; }
+    /* lines joined where one ends in a backslash outside a string (hex data runs on over several lines) */
+    char key[1024] = ""; int nv = 0; char *line = t;
+    size_t cap = 1 << 16; char *buf = malloc(cap); uint8_t *bin = malloc(cap);
+    while (*line) {
+        size_t bl = 0; char *e;
+        for (;;) {
+            e = line + strcspn(line, "\r\n"); size_t l = (size_t)(e - line);
+            while (l && (line[l - 1] == ' ' || line[l - 1] == '\t')) l--;
+            int cont = l && line[l - 1] == '\\';   /* only hex data runs on: strings end in a quote, keys in ] */
+            if (bl + l + 1 > cap) break;
+            memcpy(buf + bl, line, cont ? l - 1 : l); bl += cont ? l - 1 : l;
+            line = e; while (*line == '\r' || *line == '\n') line++;
+            if (!cont || !*line) break;
+            while (*line == ' ' || *line == '\t') line++;
+        }
+        buf[bl] = 0; char *s = buf; while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') {
+            char *c = strrchr(s, ']'); if (c) *c = 0;
+            size_t sk = 0; const char *r = s[1] == '-' ? 0 : reg_root(s + 1, &sk);   /* [-KEY] deletes: nothing to import */
+            if (r) snprintf(key, sizeof key, "%s%s", r, s + 1 + sk); else key[0] = 0;
+            if (key[0]) { char *lk = lower_dup(key); for (char *q = lk; (q = strchr(q, '\\')); q++) { *q = 0; key_add(lk); *q = '\\'; } key_add(lk); free(lk); }
+            continue;
+        }
+        if (!key[0] || (*s != '"' && *s != '@')) continue;
+        char name[512] = ""; size_t ni = 0;
+        if (*s == '@') s++;
+        else { s++; while (*s && *s != '"' && ni < sizeof name - 1) { if (*s == '\\' && s[1]) s++; name[ni++] = *s++; } name[ni] = 0; if (*s == '"') s++; }
+        while (*s == ' ') s++; if (*s != '=') continue; s++; while (*s == ' ') s++;
+        if (*s == '"') {                                  /* REG_SZ */
+            s++; size_t n = 0; while (*s && *s != '"' && n < cap - 1) { if (*s == '\\' && s[1]) s++; bin[n++] = (uint8_t)*s++; }
+            bin[n++] = 0; reg_put(key, name, 1, bin, (uint32_t)n); nv++;
+        } else if (!strncasecmp(s, "dword:", 6)) {
+            uint32_t x = (uint32_t)strtoul(s + 6, 0, 16); reg_put(key, name, 4, (uint8_t *)&x, 4); nv++;
+        } else if (!strncasecmp(s, "hex", 3)) {
+            uint32_t type = 3; s += 3;
+            if (*s == '(') { type = (uint32_t)strtoul(s + 1, &s, 16); if (*s == ')') s++; }
+            if (*s != ':') continue; s++;
+            size_t n = 0;
+            while (*s && n < cap) { while (*s == ',' || *s == ' ' || *s == '\t') s++; int h = hexv(s[0]), l = hexv(s[1]); if (h < 0 || l < 0) break; bin[n++] = (uint8_t)(h << 4 | l); s += 2; }
+            if (type == 2 || type == 7) {                 /* UTF-16 strings in the file; the store keeps them as 8-bit text */
+                size_t m = 0; for (size_t i = 0; i + 1 < n; i += 2) bin[m++] = bin[i + 1] ? '?' : bin[i];
+                if (!m || bin[m - 1]) bin[m++] = 0;
+                n = m;
+            }
+            if (type == 1 || type == 2 || type == 3 || type == 4 || type == 7 || type == 11) { reg_put(key, name, type, bin, (uint32_t)n); nv++; }
+        }
+    }
+    free(buf); free(bin); free(t);
+    return nv;
+}
+static void reg_save(void);
+/* the first run (no registry.txt yet): every .reg file at the top of the program's folder, in name order */
+static void reg_seed(void) {
+    char d[1100]; snprintf(d, sizeof d, "%s/data", pe2_root);
+    DIR *dir = opendir(d); if (!dir) return;
+    char *names[64]; int nn = 0; struct dirent *de;
+    while ((de = readdir(dir)) && nn < 64) { size_t l = strlen(de->d_name); if (l > 4 && !strcasecmp(de->d_name + l - 4, ".reg")) names[nn++] = strdup(de->d_name); }
+    closedir(dir);
+    for (int i = 0; i < nn; i++) for (int j = i + 1; j < nn; j++) if (strcasecmp(names[j], names[i]) < 0) { char *x = names[i]; names[i] = names[j]; names[j] = x; }
+    int any = 0;
+    for (int i = 0; i < nn; i++) {
+        char p[1400]; snprintf(p, sizeof p, "%s/%s", d, names[i]);
+        int n = reg_import(p); if (n) { any = 1; fprintf(stderr, "pe2: registry: imported %d values from %s\n", n, names[i]); }
+        free(names[i]);
+    }
+    if (any) reg_save();
+}
 static void reg_load(void) {
     if (g_rloaded) return; g_rloaded = 1;
     char p[1024]; snprintf(p, sizeof p, "%s/registry.txt", pe2_root);
-    FILE *f = fopen(p, "r"); if (!f) return;
+    FILE *f = fopen(p, "r"); if (!f) { reg_seed(); return; }
     char line[4096];
     while (fgets(line, sizeof line, f)) {
         char *k = strtok(line, "\t\n"), *n = strtok(0, "\t\n"), *t = strtok(0, "\t\n"), *d = strtok(0, "\n");

@@ -764,13 +764,14 @@ NATIVE(kernel32, MapViewOfFile, 5) {
     /* (mapping, access, offset high, offset low, bytes). The offset was read from (access, high): FILE_MAP_READ made
        every view start 16 GB into the file, past its end, so a view read as zeros (WinMerge showed NULs for text) */
     uint64_t off = (uint64_t)a[2] << 32 | a[3]; if (off >= m->size && m->size) { set_last_error(5); return 0; } uint32_t n = a[4] ? a[4] : m->size - (uint32_t)off;
-    uint32_t sz = (n + 0xfff) & ~0xfffu, addr = pages_alloc(sz); if (!addr) { set_last_error(8); return 0; }
+    /* whole host pages: the kernel maps a file in 16 KB pages on Apple silicon (pages_alloc_host) */
+    uint32_t hp = (uint32_t)getpagesize(), sz = (n + hp - 1) & ~(hp - 1), addr = pages_alloc_host(sz); if (!addr) { set_last_error(8); return 0; }
     int prot = PROT_READ | ((m->prot == 4 || m->prot == 8 || m->prot == 0x40) ? PROT_WRITE : 0) | (m->prot >= 0x10 ? PROT_EXEC : 0);
     if (m->fd >= 0) {
         /* only the pages the file really has come from the file: on macOS a mapped page past a file's end faults
            (SIGBUS, TrackMania Nations Forever reading resource.pak). Past it stays zero memory, as Windows gives. */
         struct stat st; uint64_t fsz = fstat(m->fd, &st) ? 0 : (uint64_t)st.st_size;
-        uint32_t fpart = fsz <= off ? 0 : (uint32_t)(((fsz - off) + 0xfff) & ~0xfffull); if (fpart > sz) fpart = sz;
+        uint32_t fpart = fsz <= off ? 0 : (uint32_t)(((fsz - off) + hp - 1) & ~(uint64_t)(hp - 1)); if (fpart > sz) fpart = sz;
         if (fpart) {
             void *r = mmap(P(addr), fpart, prot, MAP_FIXED | (m->prot == 8 ? MAP_PRIVATE : MAP_SHARED), m->fd, (off_t)off);
             if (r == MAP_FAILED) { host_errno_to_win(); pages_free(addr, sz); return 0; }

@@ -44,6 +44,7 @@ NATIVE(kernel32, GlobalAlloc, 2) { return A32(lo_alloc(a[1], a[0] & 0x40)); }
 NATIVE(kernel32, GlobalFree, 1) { lo_free(P(a[0])); return 0; }
 NATIVE(kernel32, GlobalLock, 1) { return a[0]; }
 NATIVE(kernel32, GlobalUnlock, 1) { return 1; }
+NATIVE(kernel32, GlobalHandle, 1) { return a[0]; }   /* a global handle is its memory (GlobalLock returns it as is) */
 
 typedef struct { uint32_t base, size; } resv;
 static resv g_resv[16384]; static uint32_t g_nresv;
@@ -86,7 +87,7 @@ NATIVE(kernel32, VirtualFree, 3) {
     }
     pthread_mutex_unlock(&g_vl);
     uint32_t s = a[0] & ~0xfffu, n = (a[1] + (a[0] & 0xfff) + 0xfff) & ~0xfffu;   /* MEM_DECOMMIT: zero it */
-    mmap(P(s), n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pages_zero(s, n);
     return 1;
 }
 /* A program that hooks another module patches its machine code: make 4 bytes writable, write a jump, restore the

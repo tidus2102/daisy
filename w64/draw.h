@@ -62,6 +62,7 @@ void w64_dc_free(gdc *d) { if (!OK(d) || d->kind != 9) return; if (d->dirty && d
 G(CreateDCW, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateDCA, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateICW, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
+G(CreateICA, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateCompatibleDC, void *, void *x) { gdc *d = w64_dc(0, 0, 0, 0); static gobj *one; if (!one) { one = bmp(1, -1, 1); one->stock = 1; } d->bmp = one; return d; }
 G(DeleteDC, int, gdc *d) { w64_dc_free(d); return 1; }
 G(DeleteObject, int, gobj *o) { if (!OK(o)) return 1; if (!live_take(o)) return 1;   /* already deleted, or not an object this layer frees (fonts) */
@@ -95,7 +96,11 @@ G(GetViewportOrgEx, int, gdc *d, int32_t *o) { o[0] = d->vx; o[1] = d->vy; retur
 G(DPtoLP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i] += d->wx - d->vx; p[2*i+1] += d->wy - d->vy; } return 1; }
 G(LPtoDP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i] -= d->wx - d->vx; p[2*i+1] -= d->wy - d->vy; } return 1; }
 G(SetBrushOrgEx, int, gdc *d, int x, int y, int32_t *o) { if (o) o[0] = o[1] = 0; return 1; }
-G(GetDeviceCaps, int, void *d, int i) { return i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 14 ? 1 : i == 24 ? -1 : i == 38 ? 0x7e99 : i == 116 ? 60 : i == 8 || i == 118 ? (int)w64_screen().width : i == 10 || i == 117 ? (int)w64_screen().height : i == 4 ? 500 : i == 6 ? 300 : 0; }
+/* the display mode a DirectDraw program set (runtime/ddraw.m); none: the Mac screen at 32 bits */
+__attribute__((weak)) int pe2_display_mode(int *w, int *h, int *bpp) { (void)w; (void)h; (void)bpp; return 0; }
+G(GetDeviceCaps, int, void *d, int i) {
+    int mw, mh, mb; if (pe2_display_mode(&mw, &mh, &mb)) { if (i == 12) return mb; if (i == 8 || i == 118) return mw; if (i == 10 || i == 117) return mh; if (i == 24) return mb <= 8 ? 256 : -1; }
+    return i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 14 ? 1 : i == 24 ? -1 : i == 38 ? 0x7e99 : i == 116 ? 60 : i == 8 || i == 118 ? (int)w64_screen().width : i == 10 || i == 117 ? (int)w64_screen().height : i == 4 ? 500 : i == 6 ? 300 : 0; }
 #define GS(n, F, T) G(Set##n, T, gdc *d, T v) { if (!OK(d)) return 0; T o = d->F; d->F = v; return o; } G(Get##n, T, gdc *d) { return OK(d) ? d->F : 0; }
 GS(BkMode, bkmode, int) GS(TextColor, text, uint32_t) GS(BkColor, bk, uint32_t) GS(TextAlign, align, uint32_t) GS(ROP2, rop, int) GS(StretchBltMode, smode, int) GS(DCBrushColor, dcb, uint32_t) GS(DCPenColor, dcp, uint32_t)
 G(GetCurrentObject, void *, gdc *d, uint32_t t) { return t == 1 ? d->pen : t == 2 ? d->br : t == 6 ? cur(d) : t == 7 ? d->bmp : 0; }
