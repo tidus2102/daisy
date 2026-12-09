@@ -3,5 +3,7 @@
   "scummvm.exe": "--gfx-mode=surfacesdl",
   "openttd.exe": "-v,win32",
   "supertux2.exe": "--renderer,sdl",
-  "ffxiv_dx11.exe": "SYS.Language=1,SYS.ScreenMode=0,SYS.ScreenWidth=1920,SYS.ScreenHeight=1080,SYS.Fps=0"
+  "ffxiv_dx11.exe": "SYS.Language=1,SYS.ScreenMode=0,SYS.ScreenWidth=1920,SYS.ScreenHeight=1080,SYS.Fps=0",
+  "_keys": "\"<exe>#keys\": extra keys for the game, set as DAISY_KEYS in its app (w64/user32.m): \"W=Up\" means W also holds Up.",
+  "roadrash.exe#keys": "W=Up,A=Left,S=Down,D=Right,X=Space,C=Enter"
 }

@@ -14,7 +14,7 @@ typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lc
 #include <wctype.h>
 #include <ctype.h>
 void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
-static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus;
+static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256], g_kreal[256], g_kalias[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus;
 static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
@@ -53,20 +53,50 @@ static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!w ||
     return NO; }
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
-- (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
+- (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); memset(g_kreal, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
 - (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
 - (void)windowDidResize:(id)n { [self moved]; }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
 /* Mac key code -> {virtual key, scan code}; scan bit 0x100 = extended */
+static void alias_key(uint32_t vk, int down); extern void (*w64_input_tap)(int kind, int a, int b);
 static const uint16_t km[128][2] = {[0]={'A',0x1e},[1]={'S',0x1f},[2]={'D',0x20},[3]={'F',0x21},[4]={'H',0x23},[5]={'G',0x22},[6]={'Z',0x2c},[7]={'X',0x2d},[8]={'C',0x2e},[9]={'V',0x2f},[11]={'B',0x30},[12]={'Q',0x10},[13]={'W',0x11},[14]={'E',0x12},[15]={'R',0x13},[16]={'Y',0x15},[17]={'T',0x14},[18]={'1',2},[19]={'2',3},[20]={'3',4},[21]={'4',5},[22]={'6',7},[23]={'5',6},[24]={0xbb,0xd},[25]={'9',0xa},[26]={'7',8},[27]={0xbd,0xc},[28]={'8',9},[29]={'0',0xb},[30]={0xdd,0x1b},[31]={'O',0x18},[32]={'U',0x16},[33]={0xdb,0x1a},[34]={'I',0x17},[35]={'P',0x19},[36]={0xd,0x1c},[37]={'L',0x26},[38]={'J',0x24},[39]={0xde,0x28},[40]={'K',0x25},[41]={0xba,0x27},[42]={0xdc,0x2b},[43]={0xbc,0x33},[44]={0xbf,0x35},[45]={'N',0x31},[46]={'M',0x32},[47]={0xbe,0x34},[48]={9,0xf},[49]={0x20,0x39},[50]={0xc0,0x29},[51]={8,0xe},[53]={0x1b,1},[54]={0x5c,0x15c},[55]={0x5b,0x15b},[56]={0xa0,0x2a},[57]={0x14,0x3a},[58]={0xa4,0x38},[59]={0xa2,0x1d},[60]={0xa1,0x36},[61]={0xa5,0x138},[62]={0xa3,0x11d},[65]={0x6e,0x53},[67]={0x6a,0x37},[69]={0x6b,0x4e},[75]={0x6f,0x135},[76]={0xd,0x11c},[78]={0x6d,0x4a},[82]={0x60,0x52},[83]={0x61,0x4f},[84]={0x62,0x50},[85]={0x63,0x51},[86]={0x64,0x4b},[87]={0x65,0x4c},[88]={0x66,0x4d},[89]={0x67,0x47},[91]={0x68,0x48},[92]={0x69,0x49},[96]={0x74,0x3f},[97]={0x75,0x40},[98]={0x76,0x41},[99]={0x72,0x3d},[100]={0x77,0x42},[101]={0x78,0x43},[103]={0x7a,0x57},[109]={0x79,0x44},[111]={0x7b,0x58},[114]={0x2d,0x152},[115]={0x24,0x147},[116]={0x21,0x149},[117]={0x2e,0x153},[118]={0x73,0x3e},[119]={0x23,0x14f},[120]={0x71,0x3c},[121]={0x22,0x151},[122]={0x70,0x3b},[123]={0x25,0x14b},[124]={0x27,0x14d},[125]={0x28,0x150},[126]={0x26,0x148}};
+/* DAISY_KEYS="W=Up,X=Space,C=Enter": while the first key is held, the game also sees the second one held, in the
+   keyboard state it polls (GetKeyboardState, GetAsyncKeyState, GetKeyState) and in DirectInput. Its own key messages
+   stay the first key's, so typing is unchanged. Road Rash's controls (Space punch, Enter kick, Up throttle) on keys
+   beside each other; a converted app sets it in its Info.plist (LSEnvironment). Names: a letter or digit, Up, Down,
+   Left, Right, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, F1-F12, or a virtual-key code (0x26). */
+static uint32_t key_named(const char *n, int len) {
+    static const struct { const char *n; uint32_t vk; } t[] = {{"up", 0x26}, {"down", 0x28}, {"left", 0x25}, {"right", 0x27}, {"space", 0x20},
+        {"enter", 0x0d}, {"return", 0x0d}, {"esc", 0x1b}, {"escape", 0x1b}, {"tab", 0x09}, {"shift", 0x10}, {"ctrl", 0x11}, {"control", 0x11},
+        {"alt", 0x12}, {"backspace", 0x08}};
+    if (len == 1 && isalnum((unsigned char)n[0])) return (uint32_t)toupper((unsigned char)n[0]);
+    if (len > 2 && n[0] == '0' && (n[1] | 0x20) == 'x') return (uint32_t)strtoul(n, 0, 16) & 255;
+    if ((n[0] | 0x20) == 'f' && len <= 3 && isdigit((unsigned char)n[1])) { int k = atoi(n + 1); if (k >= 1 && k <= 12) return 0x6f + (uint32_t)k; }
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if ((int)strlen(t[i].n) == len && !strncasecmp(n, t[i].n, (size_t)len)) return t[i].vk;
+    return 0;
+}
+static int alias_init(void) {
+    static int done, any; if (done) return any; done = 1; const char *e = getenv("DAISY_KEYS"); if (!e) return 0;
+    while (*e) { const char *c = strchr(e, ','), *q = strchr(e, '='); size_t n = c ? (size_t)(c - e) : strlen(e);
+        if (q && q < e + n) { uint32_t s = key_named(e, (int)(q - e)), d = key_named(q + 1, (int)(e + n - q - 1)); if (s && d && s != d) { g_kalias[s] = (uint8_t)d; any = 1; } else fprintf(stderr, "w64: DAISY_KEYS: cannot read \"%.*s\"\n", (int)n, e); }
+        e += n; if (*e == ',') e++; }
+    return any;
+}
+static void alias_key(uint32_t vk, int down) {
+    if (!alias_init()) return; vk &= 255; g_kreal[vk] = (uint8_t)down;
+    uint32_t d = g_kalias[vk] ? g_kalias[vk] : vk; int held = g_kreal[d]; for (int s = 0; s < 256 && !held; s++) held = g_kalias[s] == d && g_kreal[s];
+    if (d == vk && !held && !down) return;   /* a key no alias names */
+    int was = g_key[d] != 0; g_key[d] = held ? 0x80 : 0;
+    if (d != vk && was != held && w64_input_tap) for (int i = 0; i < 128; i++) if (km[i][0] == d) { uint32_t sc = km[i][1]; w64_input_tap(0, (int)((sc & 0xff) | (sc > 0xff ? 0x80 : 0)), held); break; }
+}
 static void rawpush(int kind, int dx, int dy, uint32_t btn, uint32_t wheel, uint32_t vk, uint32_t sc, int up) { if (!(g_raw & (kind ? 2 : 1))) return; uint32_t i = g_rawn++ % 256; g_rawq[i].kind = kind; g_rawq[i].dx = dx; g_rawq[i].dy = dy; g_rawq[i].btn = btn; g_rawq[i].wheel = wheel; g_rawq[i].vk = vk; g_rawq[i].scan = sc; g_rawq[i].up = up; post(g_focus, 0xff, 0, 0x1000 + i); }
 /* every key, button, motion and wheel step, for a DirectInput that keeps its own state (a 32-bit program on this window
    layer, runtime/w32glue.m: TrackMania's menus read the mouse buttons through DirectInput and saw no click). kind 0 key
    (a = DirectInput key code, b = down), 1 button (a = 0 left, 1 right, 2 middle; b = down), 2 motion (a, b = dx, dy),
    3 wheel (a = delta) */
 void (*w64_input_tap)(int kind, int a, int b);
-static uint8_t g_code[256]; static void keyev(w64win *w, int code, int down, int rep) { uint32_t vk = km[code & 127][0], sc = km[code & 127][1]; if (!vk) return; if (w64_input_tap) w64_input_tap(0, (int)((sc & 0xff) | (sc > 0xff ? 0x80 : 0)), down); g_code[vk & 255] = code & 127; uint32_t g = vk >= 0xa0 && vk <= 0xa1 ? 0x10 : vk >= 0xa2 && vk <= 0xa3 ? 0x11 : vk >= 0xa4 && vk <= 0xa5 ? 0x12 : vk; g_key[vk] = g_key[g] = down ? 0x80 : 0; int sys = g == 0x12 || (g_key[0x12] && g != 0x11); rawpush(1, 0, 0, 0, 0, g, sc, !down); post(w, (sys ? 0x104 : 0x100) + !down, g, 1 | (int64_t)(sc & 0xff) << 16 | (int64_t)(sc >> 8) << 24 | (rep ? 1ll << 30 : 0) | (down ? 0 : 3ll << 30)); }
+static uint8_t g_code[256]; static void keyev(w64win *w, int code, int down, int rep) { uint32_t vk = km[code & 127][0], sc = km[code & 127][1]; if (!vk) return; if (w64_input_tap) w64_input_tap(0, (int)((sc & 0xff) | (sc > 0xff ? 0x80 : 0)), down); g_code[vk & 255] = code & 127; uint32_t g = vk >= 0xa0 && vk <= 0xa1 ? 0x10 : vk >= 0xa2 && vk <= 0xa3 ? 0x11 : vk >= 0xa4 && vk <= 0xa5 ? 0x12 : vk; g_key[vk] = g_key[g] = down ? 0x80 : 0; alias_key(vk, down); if (g != vk) alias_key(g, down); int sys = g == 0x12 || (g_key[0x12] && g != 0x11); rawpush(1, 0, 0, 0, 0, g, sc, !down); post(w, (sys ? 0x104 : 0x100) + !down, g, 1 | (int64_t)(sc & 0xff) << 16 | (int64_t)(sc >> 8) << 24 | (rep ? 1ll << 30 : 0) | (down ? 0 : 3ll << 30)); }
 static void mouse(w64win *w, uint32_t m, int vk, int down, uint32_t rbtn, uint64_t extra) { if (vk) g_key[vk] = down ? 0x80 : 0; if (vk && w64_input_tap) w64_input_tap(1, vk == 1 ? 0 : vk == 2 ? 1 : 2, down); uint64_t k = (g_key[1] ? 1 : 0) | (g_key[2] ? 2 : 0) | (g_key[0x10] ? 4 : 0) | (g_key[0x11] ? 8 : 0) | (g_key[4] ? 16 : 0); post(w, m, k | extra, ((int64_t)(int)g_my & 0xffff) << 16 | ((int)g_mx & 0xffff)); if (rbtn) rawpush(0, 0, 0, rbtn, (uint32_t)(extra >> 16), 0, 0, 0); }
 static void poschanged(w64win *w) { uint8_t b[40] = {0}; memcpy(b, &w, 8); int32_t v[5] = {w->rx, w->ry, w->rw, w->rh, 3}; memcpy(b + 16, v, 20); wsend(w, 0x47, 0, (int64_t)b); }
 static w64win *of(NSWindow *n) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->win == n) return g_w[i]; return 0; }
