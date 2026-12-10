@@ -28,7 +28,7 @@ NATIVE(kernel32, MoveFileExW, 3) { char *x = w2u(P(a[0])), *y = a[1] ? w2u(P(a[1
 NATIVE(kernel32, MoveFileExA, 3) { return mv(P(a[0]), a[1] ? P(a[1]) : 0); }
 NATIVE(kernel32, CopyFileA, 3) {
     char *hx = win2host(P(a[0])), *hy = win2host(P(a[1]));
-    int in = open(hx, O_RDONLY), out = in >= 0 ? open(hy, O_WRONLY | O_CREAT | (a[2] ? O_EXCL : O_TRUNC), 0644) : -1;
+    pe2_cow(hy); int in = open(hx, O_RDONLY), out = in >= 0 ? open(hy, O_WRONLY | O_CREAT | (a[2] ? O_EXCL : O_TRUNC), 0644) : -1;
     char buf[65536]; ssize_t n; int ok = in >= 0 && out >= 0;
     while (ok && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) ok = 0;
     if (in >= 0) close(in); if (out >= 0) close(out);

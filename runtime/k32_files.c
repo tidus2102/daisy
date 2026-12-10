@@ -111,6 +111,7 @@ static uint32_t create_file(const char *wp, uint32_t access, uint32_t disp, uint
     case 4: fl |= O_CREAT; break;
     case 5: fl |= O_TRUNC; break;
     }
+    if (!isdir && (fl & (O_WRONLY | O_RDWR | O_TRUNC))) pe2_cow(h);   /* never write into a portable app's own files */
     int fd = isdir ? open(h, O_RDONLY) : open(h, fl, 0644);
     if (trace()) fprintf(stderr, "pe2: CreateFile %s -> %s fd=%d\n", wp, h, fd);
     if (fd < 0) { host_errno_to_win(); free(h); return 0xffffffff; }
@@ -301,7 +302,7 @@ NATIVE(kernel32, MoveFileA, 2) { return move_w(P(a[0]), P(a[1])); }
 NATIVE(kernel32, MoveFileW, 2) { char *x = w2u(P(a[0])), *y = w2u(P(a[1])); uint32_t r = move_w(x, y); free(x); free(y); return r; }
 NATIVE(kernel32, CopyFileW, 3) {
     char *x = w2u(P(a[0])), *y = w2u(P(a[1])); char *hx = win2host(x), *hy = win2host(y);
-    int in = open(hx, O_RDONLY), out = in >= 0 ? open(hy, O_WRONLY | O_CREAT | (a[2] ? O_EXCL : O_TRUNC), 0644) : -1;
+    pe2_cow(hy); int in = open(hx, O_RDONLY), out = in >= 0 ? open(hy, O_WRONLY | O_CREAT | (a[2] ? O_EXCL : O_TRUNC), 0644) : -1;
     char buf[65536]; ssize_t n; int ok = in >= 0 && out >= 0;
     while (ok && (n = read(in, buf, sizeof buf)) > 0) ok = write(out, buf, n) == n;
     if (in >= 0) close(in); if (out >= 0) close(out);

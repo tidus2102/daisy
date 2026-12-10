@@ -346,6 +346,10 @@ cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversi
 # uses for the first time is recorded there, rewritten to Metal source by the tool and compiled by the system, so no
 # Metal compiler is needed and nothing has to be learned ahead of time.
 mkdir -p "$B/learn/d3d9" "$B/$n.app/Contents/Helpers"; [ -d "$D/learn" ] && cp -R "$D/learn/." "$B/learn/" 2>/dev/null
+# what the program wrote outside its own folder stays across a conversion: its saves (a game's "My Documents", under
+# Documents and Settings) and its settings (registry.txt). A second conversion of Max Payne lost both: the folder is replaced.
+[ -d "$D/Documents and Settings" ] && /usr/bin/ditto "$D/Documents and Settings" "$B/Documents and Settings"
+[ -f "$D/registry.txt" ] && cp -p "$D/registry.txt" "$B/registry.txt"
 clang -arch x86_64 -arch arm64 -O1 -w -DDAISY_BUILDER -o "$B/$n.app/Contents/Helpers/shtool" "$K/kit/tools/shtool.c" "$K/kit/runtime/d3d9_shader.c" "$K/kit/runtime/d3d9_ff.c" 2>>"$B/build.log" \
     || { echo "FAILED: could not build the shader tool"; exit 1; }
 # Direct3D 11: the same idea. Its shader rewriter is a Python tool, so a program that uses Direct3D 11 also gets the

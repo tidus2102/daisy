@@ -605,13 +605,14 @@ static char *hwpath(uint32_t p) { char *u = w2u(P(p)); int c = win_console_name(
    host stream sent every later runtime line, crash reports too, into the game's folder (OpenArena went silent). */
 static FILE *std_reopen(const char *path, const char *mode, int slot) {
     if (!path) return 0;
+    if (strpbrk(mode, "wa+")) pe2_cow(path);
     if (slot < 3 && strncmp(path, "/dev/fd/", 8)) return fopen(path, mode);
     return freopen(path, mode, g_hf[slot]);
 }
 static int con_same(const char *name, int slot) { int c = win_console_name(name); return c && slot < 3 && (c == 1 ? slot == 0 : slot != 0); }
 static void wmode(uint32_t w, char *o) { const wc *s = P(w); int i = 0; for (; s[i] && i < 31; i++) o[i] = (char)s[i]; o[i] = 0; }
 static uint32_t do_fopen(char *path, const char *mode) {
-    char m[8]; int text = hmode(mode, m); FILE *h = path ? fopen(path, m) : 0; int e = errno; free(path);
+    char m[8]; int text = hmode(mode, m); if (path && strpbrk(m, "wa+")) pe2_cow(path); FILE *h = path ? fopen(path, m) : 0; int e = errno; free(path);
     if (!h) { errno = e; fail(); return 0; } return newf(h, text);
 }
 CRT(fopen) { return do_fopen(hpath(a[0]), S(1)); }
@@ -850,7 +851,7 @@ static int hflags(uint32_t f) {
     int o = (f & 3) == 1 ? O_WRONLY : (f & 3) == 2 ? O_RDWR : O_RDONLY;
     if (f & 8) o |= O_APPEND; if (f & 0x100) o |= O_CREAT; if (f & 0x200) o |= O_TRUNC; if (f & 0x400) o |= O_EXCL; return o;
 }
-static uint32_t do_open(char *p, uint32_t fl, uint32_t mode) { int fd = p ? open(p, hflags(fl), (mode & 0x80) ? 0644 : 0444) : -1; int e = errno; free(p); if (fd < 0) { errno = e; return fail(); } return (uint32_t)fd; }
+static uint32_t do_open(char *p, uint32_t fl, uint32_t mode) { if (p && (fl & 0x203)) pe2_cow(p); int fd = p ? open(p, hflags(fl), (mode & 0x80) ? 0644 : 0444) : -1; int e = errno; free(p); if (fd < 0) { errno = e; return fail(); } return (uint32_t)fd; }
 CRT(_open) { return do_open(hpath(a[0]), a[1], a[2]); }
 CRT(_wopen) { return do_open(hwpath(a[0]), a[1], a[2]); }
 CRTN(wopen_cxx, "?_wopen@@YAHPB_WHH@Z") { return do_open(hwpath(a[0]), a[1], a[2]); }

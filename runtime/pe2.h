@@ -134,6 +134,8 @@ uint8_t *pe2_new_teb(uint32_t stack_size);
 void     pe2_thread_attach(int attach);
 void     pe2_run(const char *exe);
 extern const char *pe2_root;      /* host directory that is drive C: */
+extern const char *pe2_ro_dir;    /* the program's files inside a portable app (read only), or 0 */
+void pe2_cow(const char *host);   /* before writing host: a link into pe2_ro_dir becomes a copy of its own */
 extern const char *pe2_program_exe;  /* the program's exe name (generated) */
 extern const char *pe2_gamedir_win;  /* e.g. C:\BF2 */
 

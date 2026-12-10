@@ -110,6 +110,7 @@ NATIVE(winmm, mmioOpenA, 3) {
         int m = fl & MMIO_RWMODE, of = m == 1 ? O_WRONLY : m == 2 ? O_RDWR : O_RDONLY;
         if (fl & MMIO_CREATE) of |= O_CREAT | O_TRUNC;
         if (of & O_WRONLY) of = (of & ~O_WRONLY) | O_RDWR;   /* the buffer may be read back after a seek */
+        if (of & (O_RDWR | O_TRUNC)) pe2_cow(host);
         fd = open(host, of, 0644);
         if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: mmioOpen %s -> %s fd=%d\n", (char *)P(a[0]), host, fd);
         free(host);

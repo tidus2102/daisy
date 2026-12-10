@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include "pe2.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -28,6 +29,7 @@ static uint32_t g_peb;
 const char *pe2_root = ".";
 const char *pe2_gamedir_win = "C:\\data";   /* the program's folder: "data" next to the app */
 static const char *g_gamedir_host;
+static void link_tree(const char *src, const char *dst);
 
 /* ---------------- modules ---------------- */
 typedef struct {
@@ -890,7 +892,7 @@ void pe2_init(int argc, char **argv) {
     extern int _NSGetExecutablePath(char *, uint32_t *);
     const char *exe_path = argv[0];
     if (_NSGetExecutablePath(exe_raw, &esz) == 0 && realpath(exe_raw, exe_real)) exe_path = exe_real;
-    char *exe_dir = strdup(exe_path); char *sl = strrchr(exe_dir, '/');
+    char *exe_dir = strdup(exe_path); char *sl = strrchr(exe_dir, '/'); char carried[1200] = "";
     if (sl) *sl = 0; else strcpy(exe_dir, ".");
     /* inside an app bundle the game folder sits next to the .app: X.app/Contents/MacOS/exe -> dir of X.app */
     size_t el = strlen(exe_dir);
@@ -900,17 +902,24 @@ void pe2_init(int argc, char **argv) {
         char rf[1200], line[1024] = ""; snprintf(rf, sizeof rf, "%.*s/Resources/daisy-root", (int)(el - 6), exe_dir);
         FILE *rfp = fopen(rf, "r"); if (rfp) { if (!fgets(line, sizeof line, rfp)) line[0] = 0; fclose(rfp); }
         line[strcspn(line, "\n")] = 0;
+        snprintf(carried, sizeof carried, "%.*s/Resources/game", (int)(el - 6), exe_dir);
         /* An app copied to another Mac (or another user) finds no folder at the path it was built with: it exited at
-           once, silently. The same place under this user's home is tried, and an app that carries the program's files
-           (Contents/Resources/game) puts them there on its first launch, so saves stay writable and the app unchanged. */
+           once, silently. The same place under this user's home is tried. An app that carries the program's files
+           (Contents/Resources/game) keeps them: they are read from inside it (pe2_ro_dir, below), and that folder gets
+           only what the program writes, so saves stay writable and the app unchanged. */
         if (line[0] && access(line, F_OK)) {
             const char *home = getenv("HOME"), *rel = strstr(line, "/Library/Application Support/");
-            char alt[1200] = "", game[1200], data[1300];
+            char alt[1200] = "", game[1200], data[6000];
             if (home && rel) snprintf(alt, sizeof alt, "%s%s", home, rel);
             snprintf(game, sizeof game, "%.*s/Resources/game", (int)(el - 6), exe_dir);
             if (alt[0] && access(alt, F_OK) && !access(game, F_OK) && !strchr(alt, '\'') && !strchr(game, '\'')) {
-                snprintf(data, sizeof data, "/bin/mkdir -p '%s' && /usr/bin/ditto '%s' '%s/data'", alt, game, alt);
-                fprintf(stderr, "pe2: first launch on this Mac: copying the program's files to %s\n", alt);
+                /* what the copy carries beside its files: the shaders learned where it was made (without them the
+                   first frames of every new sight stall to compile), the program's settings and its saves */
+                snprintf(data, sizeof data, "/bin/mkdir -p '%s/data' && cd '%s/..' && "
+                         "{ [ ! -d learn ] || /usr/bin/ditto learn '%s/learn'; } && { [ ! -f registry.txt ] || /bin/cp registry.txt '%s/'; } && "
+                         "{ [ ! -d saves ] || /usr/bin/ditto saves '%s/Documents and Settings'; }",
+                         alt, game, alt, alt, alt);
+                fprintf(stderr, "pe2: first launch on this Mac: the program's settings, saves and shaders go to %s\n", alt);
                 if (system(data)) fprintf(stderr, "pe2: could not copy the program's files to %s\n", alt);
             }
             if (alt[0] && !access(alt, F_OK)) snprintf(line, sizeof line, "%s", alt);
@@ -922,6 +931,10 @@ void pe2_init(int argc, char **argv) {
     if (!abs_root) fatal("cannot resolve root %s", root ? root : exe_dir);
     pe2_root = abs_root;
     char *gd = malloc(1024); snprintf(gd, 1024, "%s/data", pe2_root); g_gamedir_host = gd;
+    /* An app that carries the program's files: data/ is a folder of links to them, made again at each launch (the app
+       may have moved), with real folders so that what the program creates lands here, never in the app; a file it
+       opens for writing is copied out first (pe2_cow). The 800 MB of a game are not copied to every Mac it runs on. */
+    if (carried[0] && !root) { char *c = realpath(carried, 0); if (c) { struct stat cs; if (!stat(c, &cs) && S_ISDIR(cs.st_mode)) { pe2_ro_dir = c; link_tree(c, gd); } else free(c); } }
     { char ld[1100]; snprintf(ld, sizeof ld, "%s/learn", pe2_root);   /* shaders met for the first time are recorded beside the app */
       if (!getenv("PE2_LEARN_DIR") && !access(ld, W_OK)) { strcat(ld, "/d3d9"); mkdir(ld, 0755); setenv("PE2_LEARN_DIR", ld, 1); } }
     struct sigaction sa = {0};
@@ -931,6 +944,25 @@ void pe2_init(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, 0);   /* kill -USR1 <pid>: where a stuck or spinning program is, printed to its log */
     sigaction(SIGILL, &sa, 0); sigaction(SIGFPE, &sa, 0);
     signal(SIGPIPE, SIG_IGN);
+}
+
+/* link_tree(src, dst): dst mirrors src, a real folder for each folder and a link for each file; a real file already in
+   dst (written by the program) stays, and a link to a file that is gone is removed */
+static void link_tree(const char *src, const char *dst) {
+    mkdir(dst, 0755);
+    DIR *d = opendir(src); if (!d) return; struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".DS_Store")) continue;
+        char s[2048], t[2048], l[2048]; snprintf(s, sizeof s, "%s/%s", src, e->d_name); snprintf(t, sizeof t, "%s/%s", dst, e->d_name);
+        struct stat ss, ts; if (stat(s, &ss)) continue; int have = !lstat(t, &ts);
+        if (S_ISDIR(ss.st_mode)) { if (have && S_ISLNK(ts.st_mode)) unlink(t); link_tree(s, t); continue; }
+        if (have && S_ISLNK(ts.st_mode)) { ssize_t n = readlink(t, l, sizeof l - 1); if (n > 0) { l[n] = 0; if (!strcmp(l, s)) continue; } unlink(t); have = 0; }
+        if (!have) symlink(s, t);
+    }
+    closedir(d);
+    /* links into an older place of the app, or to files the app no longer has */
+    if ((d = opendir(dst))) { while ((e = readdir(d))) { char t[2048]; struct stat ts, x; snprintf(t, sizeof t, "%s/%s", dst, e->d_name);
+        if (!lstat(t, &ts) && S_ISLNK(ts.st_mode) && stat(t, &x)) unlink(t); } closedir(d); }
 }
 
 uint32_t pe2_exe_base;

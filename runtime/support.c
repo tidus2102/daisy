@@ -1,5 +1,8 @@
 /* Handles, waitable objects, strings and path mapping shared by the native Windows functions. */
 #include "pe2.h"
+#include <copyfile.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -51,6 +54,20 @@ uint32_t u2w(const char *s, uint16_t *out, uint32_t cap) {
     }
     if (cap) out[n] = 0;
     return n;
+}
+
+/* An app that carries the program's files (loader.c link_tree): the folder inside it they are read from, and pe2_cow,
+   called before a file is opened for writing or changed, which turns a link to one of them into a copy of its own, so
+   a write never reaches the app (it would break its signature) */
+const char *pe2_ro_dir;
+void pe2_cow(const char *h) {
+    struct stat ls; char t[2048], tmp[2100]; size_t rl;
+    if (!pe2_ro_dir || !h || lstat(h, &ls) || !S_ISLNK(ls.st_mode)) return;
+    ssize_t n = readlink(h, t, sizeof t - 1); if (n <= 0) return; t[n] = 0;
+    rl = strlen(pe2_ro_dir); if (strncmp(t, pe2_ro_dir, rl) || t[rl] != '/') return;
+    snprintf(tmp, sizeof tmp, "%s.daisy-copy", h);
+    if (copyfile(t, tmp, 0, COPYFILE_DATA) == 0) { chmod(tmp, 0644); if (rename(tmp, h)) unlink(tmp); }
+    else unlink(tmp);
 }
 
 /* ---- paths: drive C: is pe2_root on the host; '\' becomes '/'; relative paths stay relative to the cwd ---- */
