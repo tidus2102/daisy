@@ -173,8 +173,7 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
     #define EMIT(ofs, data) do { if (out && n < cap) { uint32_t *e = (uint32_t *)(out + n * osz); memset(e, 0, osz); e[0] = (ofs); e[1] = (data); e[2] = ts; e[3] = d->seq++; } n++; } while (0)
     if (d->kind == 1) {
         uint8_t sc; int dn; uint32_t t, s;
-        while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { ts = t; if (out) EMIT(sc, dn ? 0x80 : 0); else n++;
-            if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput key %u %s -> %s (size %u, room %u, flags %#x)\n", sc, dn ? "down" : "up", out ? "read" : "dropped", osz, cap, a[4]); }
+        while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { ts = t; if (out) EMIT(sc, dn ? 0x80 : 0); else n++; }
     } else {
         if (pe2_mouse_dx) { EMIT(0, (uint32_t)pe2_mouse_dx); pe2_mouse_dx = 0; }
         if (pe2_mouse_dy) { EMIT(4, (uint32_t)pe2_mouse_dy); pe2_mouse_dy = 0; }

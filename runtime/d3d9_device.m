@@ -396,7 +396,6 @@ COM(IDirect3DDevice9, SetGammaRamp, 4) {
         [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; gamma_apply(1); }];
         [nc addObserverForName:NSApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; gamma_apply(0); }]; }
     int full = !g_windowed;
-    if (getenv("PE2_GAMMALOG")) fprintf(stderr, "d3d: gamma ramp mid %u top %u (%s)\n", g_ramp[128], g_ramp[255], full ? "applied" : "windowed: ignored");
     if (full) { if (pthread_main_np()) gamma_apply(NSApp.isActive); else dispatch_async(dispatch_get_main_queue(), ^{ gamma_apply(NSApp.isActive); }); }
     return 0;
 }
@@ -458,18 +457,11 @@ static void dump_frame(device *d, uint64_t n) {
 }
 static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
-/* The frame PE2_DRAWLOG_FRAME logs every draw of. With PE2_DRAWLOG_FRAME=file:<path>, the frame after that file
-   appears (touch <path>; it is removed): for a picture that comes at no frame number known in advance, such as a
-   level start's. The device that presents looks for it, so it is the copy of this code that draws the program. */
-static long g_drawlog_at = -1;
+/* The frame PE2_DRAWLOG_FRAME logs every draw of */
 long pe2_drawlog_frame(void) {
     static long v = -2;
-    if (v == -2) { const char *e = getenv("PE2_DRAWLOG_FRAME"); v = e ? (strncmp(e, "file:", 5) ? atol(e) : -3) : -1; }
-    return v == -3 ? g_drawlog_at : v;
-}
-static void drawlog_poll(void) {
-    const char *e = getenv("PE2_DRAWLOG_FRAME"); if (!e || strncmp(e, "file:", 5)) return;
-    if (!access(e + 5, F_OK)) { unlink(e + 5); pe2_drawlog_frame(); g_drawlog_at = (long)g_total_frames + 1; fprintf(stderr, "d3d: draw log for frame %ld\n", g_drawlog_at); }
+    if (v == -2) v = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+    return v;
 }
 /* DAISYShowFPS (defaults write <the app's bundle id> DAISYShowFPS -bool YES, or DAISY_FPS=1): frames a second in
    the bottom right corner, over the game, counted twice a second. */
@@ -497,7 +489,6 @@ static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
-        drawlog_poll();
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
@@ -537,9 +528,7 @@ static uint32_t present(device *d) {
         double now = CACurrentMediaTime();
         static double prev_frame, slowest; if (prev_frame && now - prev_frame > slowest) slowest = now - prev_frame; prev_frame = now;   /* the longest frame: a stall the average hides */
         if (!g_t0) g_t0 = now;
-        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame, slowest %.0f ms\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1), slowest * 1000); slowest = 0;
-            { static const char *wv; static int wi; if (!wi) { wi = 1; wv = getenv("PE2_WATCH"); }   /* PE2_WATCH=addr,addr: program words shown with it */
-              for (const char *q = wv; q && *q;) { char *e; uint32_t ad = (uint32_t)strtoul(q, &e, 16); if (e == q) break; fprintf(stderr, "d3d: watch %#x = %#x\n", ad, *(uint32_t *)P(ad)); q = *e == ',' ? e + 1 : e; } } g_frames = 0; d->draws = 0; g_t0 = now; }
+        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame, slowest %.0f ms\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1), slowest * 1000); slowest = 0; g_frames = 0; d->draws = 0; g_t0 = now; }
         extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
         pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();

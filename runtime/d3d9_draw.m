@@ -652,11 +652,6 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             if (texlog) { res *t = R(s->tex[0]); fprintf(stderr, " | levels %u pool %u usage %#x dirty %u", t->levels, t->pool, t->usage, t->gpu_dirty);
                 for (uint32_t l = 0; l < t->levels && l < 12; l++) { uint8_t *sh = t->shadow[l]; uint32_t nz = 0, n = sh ? t->pitch[l] * 4 : 0; for (uint32_t q = 0; q < n; q++) nz += sh[q] != 0; fprintf(stderr, " L%u:%s%u", l, sh ? "" : "none/", nz); } }
             if (!ps) fprintf(stderr, " | ff c0 %u/%u/%u a0 %u", s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4]);
-            if (!ps) { for (int st = 1; st < 8 && s->tss[st - 1][1] != 1; st++) fprintf(stderr, " c%d %u/%u/%u a%d %u/%u/%u ti%u", st, s->tss[st][1], s->tss[st][2], s->tss[st][3], st, s->tss[st][4], s->tss[st][5], s->tss[st][6], s->tss[st][11]);
-                fprintf(stderr, " | lit %u amb %08x cv %u src %u/%u/%u/%u spec %u mat d %.2f,%.2f,%.2f,%.2f a %.2f,%.2f,%.2f e %.2f,%.2f,%.2f", s->rs[137], s->rs[139], s->rs[141], s->rs[145], s->rs[147], s->rs[146], s->rs[148], s->rs[29],
-                        s->material[0], s->material[1], s->material[2], s->material[3], s->material[4], s->material[5], s->material[6], s->material[12], s->material[13], s->material[14]);
-                for (int i = 0; i < 8; i++) if (s->light_on[i]) fprintf(stderr, " L%d t%u d %.2f,%.2f,%.2f a %.2f,%.2f,%.2f dir %.2f,%.2f,%.2f r %.0f att %.2f/%.3f/%.4f", i, *(uint32_t *)s->light[i],
-                        s->light[i][1], s->light[i][2], s->light[i][3], s->light[i][9], s->light[i][10], s->light[i][11], s->light[i][16], s->light[i][17], s->light[i][18], s->light[i][19], s->light[i][21], s->light[i][22], s->light[i][23]); }
             fprintf(stderr, " | %s", d->rt[0] == d->bb ? "BB" : "offscreen");
             if (vs) fprintf(stderr, " | vsname vs_%016llx", fnv64(vs->code, 4 * vs->ncode));
             if (ps) fprintf(stderr, " psname ps_%016llx", fnv64(ps->code, 4 * ps->ncode));
@@ -667,13 +662,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             { res *vb0 = R(s->stream[0]); if (vb0 && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
             /* first vertex of stream 0 as floats, and the declaration */
             res *vb = R(s->stream[0]);
-            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]);
-                if (!vs && !k.ff.fvf_pos) { float wv[16], m[16], c[4]; mat_mul(s->xf[256], s->xf[2], wv); mat_mul(wv, s->xf[3], m);   /* where it lands: clip space */
-                    for (int j = 0; j < 4; j++) c[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + m[12 + j];
-                    fprintf(stderr, " clip %.3g %.3g %.3g %.3g ndc %.3g %.3g %.3g", c[0], c[1], c[2], c[3], c[0] / c[3], c[1] / c[3], c[2] / c[3]);
-                    static uint64_t shown; if (shown != pe2_frame_no()) { shown = pe2_frame_no();   /* the frame's matrices, once */
-                        const char *nm[3] = {"world", "view", "proj"}; const float *mm[3] = {s->xf[256], s->xf[2], s->xf[3]};
-                        for (int q = 0; q < 3; q++) { fprintf(stderr, "\n  %s", nm[q]); for (int j = 0; j < 16; j++) fprintf(stderr, "%s%.4g", j % 4 ? " " : " | ", mm[q][j]); } } } }
+            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
             for (int x = 0; x < nel; x++) fprintf(stderr, " [s%u o%u t%u u%u.%u]", el[x].stream, el[x].offset, el[x].type, el[x].usage, el[x].index);
             fprintf(stderr, "\n");
         }

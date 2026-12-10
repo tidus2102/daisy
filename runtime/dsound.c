@@ -116,14 +116,6 @@ static void mix(float *out, uint32_t frames) {
             if (passed) pe2_set_event_native(b->notes[k].event);
         }
     }
-    static int dslog = -1; if (dslog < 0) dslog = getenv("PE2_DSLOG") != 0;
-    if (dslog) {   /* PE2_DSLOG: what is heard, every 3 seconds: the loudest sample, and the buffers playing (and their volumes) */
-        static uint32_t done; static float peak; char vols[160] = ""; int np = 0;
-        for (uint32_t i = 0; i < frames * 2; i++) { float v = fabsf(out[i]); if (v > peak) peak = v; }
-        if ((done += frames) >= OUT_RATE * 3) {
-            for (dsbuf *b = g_bufs; b; b = b->next) if (b->playing && !b->primary && np++ < 12) snprintf(vols + strlen(vols), sizeof vols - strlen(vols), " %d", b->volume);
-            fprintf(stderr, "dsound: peak %.3f, %d playing:%s\n", peak, np, vols); done = 0; peak = 0; }
-    }
     pthread_mutex_unlock(&g_mix);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
 }
@@ -231,7 +223,6 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
     if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
-    if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: buffer %u bytes, %u ch %u bit %u Hz, flags %#x%s\n", size, b->channels, b->bits, b->freq, flags, primary ? " (primary)" : "");
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
@@ -313,11 +304,10 @@ COM(IDirectSoundBuffer8, Lock, 8) {
 COM(IDirectSoundBuffer8, Unlock, 5) { return DS_OK; }
 COM(IDirectSoundBuffer8, Play, 4) {
     dsbuf *b = B(a[0]);
-    if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: play %u bytes%s vol %d\n", b->size, a[3] & 1 ? " looping" : "", b->volume);
     pthread_mutex_lock(&g_mix); b->playing = 1; b->looping = a[3] & 1; if (b->pos >= b->size) b->pos = 0; pthread_mutex_unlock(&g_mix);
     return DS_OK;
 }
-COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: stop %u bytes at %.0f%s\n", b->size, (double)b->pos, b->playing ? "" : " (not playing)"); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
+COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetCurrentPosition, 2) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->pos = b->size ? a[1] % b->size : 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetFormat, 2) { return DS_OK; }
 COM(IDirectSoundBuffer8, SetVolume, 2) { B(a[0])->volume = (int32_t)a[1]; return DS_OK; }
