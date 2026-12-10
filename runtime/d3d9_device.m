@@ -464,9 +464,28 @@ long pe2_drawlog_frame(void) {
     return v;
 }
 /* DAISYShowFPS (defaults write <the app's bundle id> DAISYShowFPS -bool YES, or DAISY_FPS=1): frames a second in
-   the bottom right corner, over the game, counted twice a second. */
+   the top right corner, over the game, counted twice a second: white with a black outline, readable on any picture */
+static CGImageRef fps_image(NSString *txt, CGFloat scale, CGSize *pt) {
+    NSFont *f = [NSFont fontWithName:@"Menlo-Bold" size:16] ?: [NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightBold];
+    const CGFloat pad = 3;   /* room for the outline */
+    NSDictionary *fill = @{NSFontAttributeName: f, NSForegroundColorAttributeName: NSColor.whiteColor};
+    NSDictionary *edge = @{NSFontAttributeName: f, NSStrokeColorAttributeName: NSColor.blackColor, NSStrokeWidthAttributeName: @(24.0)};
+    NSSize ts = [txt sizeWithAttributes:fill]; CGSize sz = CGSizeMake(ceil(ts.width) + 2 * pad, ceil(ts.height) + 2 * pad); *pt = sz;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(0, (size_t)(sz.width * scale), (size_t)(sz.height * scale), 8, 0, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs); if (!c) return 0;
+    CGContextScaleCTM(c, scale, scale);
+    NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithCGContext:c flipped:NO];
+    [NSGraphicsContext saveGraphicsState]; NSGraphicsContext.currentContext = g;
+    /* the stroke is centred on the letters' edges: drawn first and wide (24% of the size, about 4 points), then the
+       white letters over it, so the outline is all outside them, about 2 points */
+    [txt drawAtPoint:NSMakePoint(pad, pad) withAttributes:edge];
+    [txt drawAtPoint:NSMakePoint(pad, pad) withAttributes:fill];
+    [NSGraphicsContext restoreGraphicsState];
+    CGImageRef im = CGBitmapContextCreateImage(c); CGContextRelease(c); return im;
+}
 static void fps_overlay(device *d) {
-    static int on = -1; static double t0; static unsigned frames; static CATextLayer *tl;
+    static int on = -1; static double t0; static unsigned frames; static CALayer *tl;
     if (on < 0) on = (getenv("DAISY_FPS") && atoi(getenv("DAISY_FPS"))) || [NSUserDefaults.standardUserDefaults boolForKey:@"DAISYShowFPS"];
     if (!on || !d->layer) return;
     double now = CACurrentMediaTime(); frames++;
@@ -475,14 +494,15 @@ static void fps_overlay(device *d) {
     NSString *txt = [NSString stringWithFormat:@"%.0f fps", frames / (now - t0)]; frames = 0; t0 = now;
     CAMetalLayer *ml = d->layer;
     dispatch_async(dispatch_get_main_queue(), ^{
+        CGFloat scale = ml.contentsScale > 0 ? ml.contentsScale : 2; CGSize sz;
+        CGImageRef im = fps_image(txt, scale, &sz); if (!im) return;
         [CATransaction begin]; [CATransaction setDisableActions:YES];
-        if (!tl) { tl = [CATextLayer new]; tl.fontSize = 16; tl.font = (__bridge CFTypeRef)@"Menlo-Bold"; tl.alignmentMode = kCAAlignmentRight;
-            tl.foregroundColor = CGColorGetConstantColor(kCGColorWhite); tl.backgroundColor = CGColorCreateGenericGray(0, 0.45); tl.cornerRadius = 4; tl.zPosition = 1000;
-            [ml addSublayer:tl]; }
-        tl.contentsScale = ml.contentsScale > 0 ? ml.contentsScale : 2;
-        CGRect b = ml.bounds; tl.frame = CGRectMake(b.size.width - 92, 8, 84, 22);   /* layer origin is the bottom left */
-        tl.string = txt;
+        if (!tl) { tl = [CALayer new]; tl.zPosition = 1000; [ml addSublayer:tl]; }
+        tl.contentsScale = scale; tl.contents = (__bridge id)im;
+        CGRect b = ml.bounds;   /* the layer's origin is its bottom left */
+        tl.frame = CGRectMake(b.size.width - sz.width - 6, b.size.height - sz.height - 6, sz.width, sz.height);
         [CATransaction commit];
+        CGImageRelease(im);
     });
 }
 static uint32_t present(device *d) {
