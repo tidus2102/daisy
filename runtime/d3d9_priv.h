@@ -50,10 +50,11 @@ typedef struct {
     int32_t scissor[4];
     float clip[6][4];
     float material[17];
+    float light[8][26]; uint8_t light_on[8];   /* D3DLIGHT9 (the D3DLIGHT8 layout too) of lights 0-7, and which are on */
 } dstate;
 typedef struct {
     uint8_t rs[256], tss[8][33], samp[20][14], tex[20], stream[16], streamfreq[16], vsf[256], psf[224], vsi[16], psi[16], vsb[16], psb[16], xf[512], clip[6];
-    uint8_t indices, decl, fvf, vs, ps, vp, scissor, material;
+    uint8_t indices, decl, fvf, vs, ps, vp, scissor, material, light[8];
 } smask;
 typedef struct { dstate s; smask m; } sblock;
 
@@ -91,6 +92,11 @@ typedef struct {
     uint64_t draws;
 } device;
 extern device *g_dev;
+/* Direct3D 8 (d3d8.m) runs on these objects: set before the first object is made */
+extern int pe2_d3d8;
+void d3d8_vtables(uint32_t *vt);
+uint32_t d3d8_device_vtable(void);
+uint32_t d3d9_copy_rects(res *src, const int32_t *rects, uint32_t n, res *dst, const int32_t *pts);
 
 void cmd_begin(device *d);
 void enc_end(device *d);

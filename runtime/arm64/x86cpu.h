@@ -41,7 +41,8 @@ typedef struct cpu {
     uint8_t ftag[8];               /* 1 = empty */
     uint32_t mxcsr;
     xmm_t x[NXMM];
-    uint64_t mm[8];                /* MMX registers (kept apart from x87, which no program in practice mixes) */
+    xmm_t mm[8];                   /* MMX registers, the low 8 bytes (the SSE code runs on them); kept apart from x87,
+                                      which programs leave with emms */
     uint32_t idf;                  /* EFLAGS ID (bit 21) as popf last wrote it: MinGW code flips it to prove cpuid
                                       exists (SDL2 saw no cpuid, so no SSE2 and no audio converters) */
     xmm_t yh[NXMM];                /* upper halves of the ymm registers (AVX); x[] holds the lower halves */
@@ -52,6 +53,8 @@ enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 extern uint8_t *pe2_mem;
 void a64_go(cpu_t *c);                                   /* dispatch to c->eip */
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn));
+/* DAISY_A64_TRACE=addr,... at build time: the registers each time the program reaches one of those instructions */
+void a64_tracept(uint32_t addr, uint32_t eax, uint32_t ecx, uint32_t edx, uint32_t ebx, uint32_t esp, uint32_t ebp, uint32_t esi, uint32_t edi);
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 #ifdef GUEST64
 /* the block map of a lifted 64-bit module: guest addresses are full 64-bit (the image's own base) */

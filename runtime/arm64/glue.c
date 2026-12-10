@@ -91,7 +91,16 @@ uint32_t pe2_a32_bad(const void *p) {
 
 /* ---------------------------------------------------------------- the block map */
 typedef void (*blk_fn)(cpu_t *);
-static uint32_t *g_keys; static blk_fn *g_fns; static uint64_t g_cap;
+/* One 64-bit word a block: its guest address above, its code's offset from a64_go below (the lifted code is in this
+   binary, within 2 GB of it). A lookup reads one word, where two arrays cost two cache misses, and every return
+   and indirect jump of the program comes here. In front, a small cache of recent targets that stays in the CPU's
+   cache; a word is written whole, so a thread reading it sees an old entry or a new one, never half of each. */
+static uint64_t *g_map; static uint64_t g_cap;
+#define BCACHE (1u << 15)
+static uint64_t g_bcache[BCACHE];
+void a64_go(cpu_t *c);
+static inline uint64_t bpack(uint32_t a, blk_fn f) { return (uint64_t)a << 32 | (uint32_t)(int32_t)((intptr_t)f - (intptr_t)a64_go); }
+static inline blk_fn bfn(uint64_t w) { return (blk_fn)((intptr_t)a64_go + (int32_t)(uint32_t)w); }
 static const pe2_entry **g_byfn; static uint64_t g_nbyfn;     /* every block sorted by host address: crash reports */
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
@@ -103,20 +112,29 @@ static void map_init(void) {
     uint64_t n = 0;
     for (const pe2_modreg *r = pe2_modules; r->name; r++) n += r->desc->count;
     g_cap = 1024; while (g_cap < 2 * n) g_cap <<= 1;
-    g_keys = calloc(g_cap, 4); g_fns = calloc(g_cap, sizeof *g_fns);
+    g_map = calloc(g_cap, 8);
     g_byfn = malloc((n + 1) * sizeof *g_byfn);
     for (const pe2_modreg *r = pe2_modules; r->name; r++)
         for (uint32_t i = 0; i < r->desc->count; i++) {
             const pe2_entry *e = &r->desc->map[i];
+            intptr_t d = (intptr_t)e->neu - (intptr_t)a64_go;
+            if (d != (int32_t)d || !e->orig) { fprintf(stderr, "pe2: block %#x is out of the map's reach\n", e->orig); _exit(70); }
             uint64_t k = hash32(e->orig) & (g_cap - 1);
-            while (g_fns[k] && g_keys[k] != e->orig) k = (k + 1) & (g_cap - 1);
-            g_keys[k] = e->orig; g_fns[k] = (blk_fn)(uintptr_t)e->neu; g_byfn[g_nbyfn++] = e;
+            while (g_map[k] && (uint32_t)(g_map[k] >> 32) != e->orig) k = (k + 1) & (g_cap - 1);
+            g_map[k] = bpack(e->orig, (blk_fn)(uintptr_t)e->neu); g_byfn[g_nbyfn++] = e;
         }
     qsort(g_byfn, g_nbyfn, sizeof *g_byfn, byfn_cmp);
 }
 static inline blk_fn lookup(uint32_t a) {
+    uint64_t *cs = &g_bcache[(a ^ (a >> 15)) & (BCACHE - 1)], w = __atomic_load_n(cs, __ATOMIC_RELAXED);
+    if ((uint32_t)(w >> 32) == a && w) return bfn(w);
     uint64_t k = hash32(a) & (g_cap - 1);
-    for (;;) { blk_fn f = g_fns[k]; if (!f || g_keys[k] == a) return f; k = (k + 1) & (g_cap - 1); }
+    for (;;) {
+        w = g_map[k];
+        if (!w) return 0;
+        if ((uint32_t)(w >> 32) == a) { __atomic_store_n(cs, w, __ATOMIC_RELAXED); return bfn(w); }
+        k = (k + 1) & (g_cap - 1);
+    }
 }
 /* the guest block a host pc is in (the nearest block start below it) */
 static uint32_t guest_of_pc(uint64_t pc) {
@@ -249,6 +267,22 @@ static void dump(cpu_t *c) {
     uint8_t *M = pe2_mem;
     if (c->r[ESP] >= 0x10000) fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", LD32(M, c->r[ESP]), LD32(M, c->r[ESP] + 4),
                                       LD32(M, c->r[ESP] + 8), LD32(M, c->r[ESP] + 12), LD32(M, c->r[ESP] + 16), LD32(M, c->r[ESP] + 20));
+    /* PE2_CRASH_WORDS=1 (or a list of addresses, "0x8884b8,0x20fece20"): the words at each register that points into the
+       program's memory, and at each listed address, for finding which object held the bad value */
+    const char *w = getenv("PE2_CRASH_WORDS");
+    if (w) {
+        static const char *rn[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+        for (int k = 0; k < 8 + 16; k++) {
+            uint32_t a; char nm[16];
+            if (k < 8) { a = c->r[k]; snprintf(nm, sizeof nm, "[%s]", rn[k]); }
+            else { if (!*w) break; char *e; a = (uint32_t)strtoul(w, &e, 0); w = *e == ',' ? e + 1 : e + strlen(e); if (!a) continue; snprintf(nm, sizeof nm, "[%#x]", a); }
+            if (a < 0x10000 || a > 0xbffffff0u) continue;
+            fprintf(stderr, "pe2: %-11s", nm); for (int j = 0; j < 12; j++) fprintf(stderr, " %08x", LD32(M, a + 4 * j)); fprintf(stderr, "\n");
+        }
+    }
+}
+void a64_tracept(uint32_t addr, uint32_t eax, uint32_t ecx, uint32_t edx, uint32_t ebx, uint32_t esp, uint32_t ebp, uint32_t esi, uint32_t edi) {
+    fprintf(stderr, "a64: at %#x eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n", addr, eax, ecx, edx, ebx, esp, ebp, esi, edi);
 }
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) {
     fprintf(stderr, "pe2: the program reached an instruction DAISY cannot run on arm64 yet: %#x %s\n", addr, what);

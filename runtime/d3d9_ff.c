@@ -1,12 +1,14 @@
 #ifdef DAISY_BUILDER   /* build tool only: never part of a built app */
 /* D3D9 fixed function -> MSL. Covers what 2D overlays, menus and simple geometry use: pre-transformed (XYZRHW)
  * and world/view/projection transformed vertices, vertex diffuse/specular, texture coordinate transforms, and the
- * texture stage cascade (COLOROP/ALPHAOP). Lighting is reduced to material/vertex colour.
+ * texture stage cascade (COLOROP/ALPHAOP), and D3D's per-vertex lighting (directional, point and spot lights).
  *
  * Constant layout in C[] for fixed-function draws (filled by the device):
  *   C[0..3]   world*view*projection (column vectors)   C[8]  viewport x, y, width, height
  *   C[10]     material diffuse   C[11] ambient          C[12] texture factor (TFACTOR)
  *   C[13..20] per-stage D3DTSS_CONSTANT                  C[16+4*i .. 19+4*i] texture transform of stage i (i<8)
+ *   C[4..7]   world*view (column vectors)                C[48+6*i .. 53+6*i] light i in view space (d3d9_draw.m)
+ *   C[96..99] material ambient, specular, emissive, power
  * (stage constants are rarely used; they overlap the transforms only when both are, which no 2005 game did)
  */
 #include "d3d9_shader.h"
@@ -50,6 +52,7 @@ char *ff_vs_msl(const ff_key *k, const vlink *pslink) {
     sbf(&b, "    float4 pos [[attribute(%d)]];\n", k->attr_pos);
     if (k->attr_diffuse >= 0) sbf(&b, "    float4 diffuse [[attribute(%d)]];\n", k->attr_diffuse);
     if (k->attr_specular >= 0) sbf(&b, "    float4 specular [[attribute(%d)]];\n", k->attr_specular);
+    if (k->lighting && k->fvf_pos != 1) sbf(&b, "    float4 nrm [[attribute(%d)]];\n", k->attr_normal);
     for (int i = 0; i < 8; i++) if (k->attr_tex[i] >= 0) sbf(&b, "    float4 t%d [[attribute(%d)]];\n", i, k->attr_tex[i]);
     sbf(&b, "};\nvertex V2F vs_main(VSIn in [[stage_in]], constant float4 *C [[buffer(0)]], constant Drv &drv [[buffer(3)]]) {\n    V2F o;\n");
     if (k->fvf_pos == 1) {
@@ -60,8 +63,42 @@ char *ff_vs_msl(const ff_key *k, const vlink *pslink) {
     } else {
         sbf(&b, "    float4 p0 = float4(in.pos.xyz, 1.0);\n    float4 p = float4(dot(C[0], p0), dot(C[1], p0), dot(C[2], p0), dot(C[3], p0));\n");
     }
-    sbf(&b, "    o.col0 = %s;\n", k->attr_diffuse >= 0 ? (k->lighting ? "in.diffuse" : "in.diffuse") : (k->lighting ? "C[10]" : "float4(1.0)"));
-    sbf(&b, "    o.col1 = %s;\n", k->attr_specular >= 0 ? "in.specular" : "float4(0.0)");
+    if (k->lighting && k->fvf_pos != 1) {
+        /* D3D's vertex lighting, in view space: emissive + ambient * (global ambient + each light's ambient) +
+           diffuse * each light's diffuse * N.L, and with specular on, specular * each light's specular * (N.H)^power;
+           a point or spot light fades by 1/(a0 + a1 d + a2 d^2) and ends at its range, a spot between its cones */
+        static const char *src[3] = {"C[%d]", "in.diffuse", "in.specular"};
+        static const int mat[4] = {10, 96, 97, 98};
+        char m[4][24]; for (int i = 0; i < 4; i++) snprintf(m[i], sizeof m[i], src[k->matsrc[i] < 3 ? k->matsrc[i] : 0], mat[i]);
+        sbf(&b, "    float3 vp = float3(dot(C[4], p0), dot(C[5], p0), dot(C[6], p0));\n"
+                "    float3 N = float3(dot(C[4].xyz, in.nrm.xyz), dot(C[5].xyz, in.nrm.xyz), dot(C[6].xyz, in.nrm.xyz));\n"
+                "    N = length(N) > 0.0 ? normalize(N) : N;\n"
+                "    float3 V = length(vp) > 0.0 ? -normalize(vp) : float3(0.0, 0.0, -1.0);\n"
+                "    float3 la = float3(0.0), ld = float3(0.0), ls = float3(0.0);\n");
+        for (int i = 0; i < 8; i++) {
+            int t = k->light_type[i], c = 48 + 6 * i; if (!t) continue;
+            sbf(&b, "    {\n        float3 L; float att = 1.0;\n");
+            if (t == 3) sbf(&b, "        L = -C[%d].xyz;\n", c + 4);
+            else {
+                sbf(&b, "        float3 d = C[%d].xyz - vp; float dist = length(d); L = dist > 0.0 ? d / dist : float3(0.0, 0.0, 1.0);\n"
+                        "        att = dist > C[%d].w ? 0.0 : 1.0 / max(C[%d].x + C[%d].y * dist + C[%d].z * dist * dist, 1e-6);\n",
+                    c + 3, c + 3, c + 5, c + 5, c + 5);
+                if (t == 2) sbf(&b, "        float rho = dot(-L, C[%d].xyz), ct = C[%d].w, cp = C[%d].w;\n"
+                                    "        att *= rho > ct ? 1.0 : rho <= cp ? 0.0 : pow(saturate((rho - cp) / max(ct - cp, 1e-6)), C[%d].w);\n",
+                    c + 4, c + 1, c + 2, c + 4);
+            }
+            sbf(&b, "        float nl = max(dot(N, L), 0.0);\n"
+                    "        la += C[%d].rgb * att; ld += C[%d].rgb * nl * att;\n", c + 2, c);
+            if (k->specular) sbf(&b, "        if (nl > 0.0) ls += C[%d].rgb * pow(max(dot(N, normalize(L + V)), 0.0), C[99].x) * att;\n", c + 1);
+            sbf(&b, "    }\n");
+        }
+        sbf(&b, "    float4 Md = %s, Ma = %s, Ms = %s, Me = %s;\n", m[0], m[1], m[2], m[3]);
+        sbf(&b, "    o.col0 = float4(saturate(Me.rgb + Ma.rgb * (C[11].rgb + la) + Md.rgb * ld), saturate(Md.a));\n");
+        sbf(&b, "    o.col1 = %s;\n", k->specular ? "float4(saturate(Ms.rgb * ls), 0.0)" : k->attr_specular >= 0 ? "in.specular" : "float4(0.0)");
+    } else {
+        sbf(&b, "    o.col0 = %s;\n", k->attr_diffuse >= 0 ? "in.diffuse" : "float4(1.0)");
+        sbf(&b, "    o.col1 = %s;\n", k->attr_specular >= 0 ? "in.specular" : "float4(0.0)");
+    }
     for (int i = 0; i < 8; i++) {
         if (k->attr_tex[i] >= 0) {
             /* D3D9 pads texture coordinates before the texture matrix: 1D (u,1,0,0), 2D (u,v,1,0) - so a 2D

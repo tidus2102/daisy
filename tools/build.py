@@ -225,7 +225,10 @@ def add_vc32(gamedir):
             if b[:2] != b'MZ' or struct.unpack_from('<H', b, struct.unpack_from('<I', b, 0x3c)[0] + 4)[0] != 0x14c: continue
         except struct.error: continue
         for d in imports(p):
-            if d in idx: continue
+            # a plain msvcrt.dll the game ships serves only what runtime/crt32.c lacks (its C++ half: RTTI, exceptions,
+            # runtime/loader.c find_reg); vcruntime140 is added all the same, as when it is absent (Max Payne ships
+            # the 1999 MSVCRT.DLL)
+            if d in idx and d != 'msvcrt.dll': continue
             if d in VC32: want.add(d)
             elif crt_family(d): crt = True
     if crt or want: want.add('vcruntime140.dll')

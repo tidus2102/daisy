@@ -1087,6 +1087,12 @@ NATIVE(kernel32, ExpandEnvironmentStringsW, 3) {
 }
 NATIVE(kernel32, GetComputerNameW, 2) { uint32_t n = u2w("MAC", P(a[0]), *(uint32_t *)P(a[1])); *(uint32_t *)P(a[1]) = n; return 1; }
 NATIVE(kernel32, GetWindowsDirectoryW, 2) { const char *s = "C:\\WINDOWS"; if (a[1] <= strlen(s)) return strlen(s) + 1; return u2w(s, P(a[0]), a[1]); }
+/* a path's short (8.3) name: the path itself, as on a disk without 8.3 names (Max Payne threw at an empty answer) */
+NATIVE(kernel32, GetShortPathNameA, 3) {
+    const char *s = P(a[0]); uint32_t n = (uint32_t)strlen(s);
+    if (!a[1] || a[2] <= n) return n + 1;
+    memmove(P(a[1]), s, n + 1); return n;
+}
 NATIVE(kernel32, GetShortPathNameW, 3) {
     char *s = w2u(P(a[0])); uint32_t need = (uint32_t)strlen(s) + 1, r = need;
     if (a[1] && a[2] >= need) r = u2w(s, P(a[1]), a[2]);

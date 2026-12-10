@@ -33,6 +33,9 @@ typedef struct {
     int8_t  attr_pos, attr_diffuse, attr_specular, attr_normal, attr_tex[8];
     uint8_t lighting, nstages, num_rt, points;
     struct { uint8_t colorop, colorarg1, colorarg2, colorarg0, alphaop, alphaarg1, alphaarg2, alphaarg0, resultarg, texindex, samp_kind, projected; } st[8];
+    /* lighting (with lighting set): each light's D3DLIGHTTYPE, 0 when off; where the material's diffuse, ambient,
+       specular and emissive colours come from (0 material, 1 vertex diffuse, 2 vertex specular); specular on */
+    uint8_t light_type[8], matsrc[4], specular;
 } ff_key;
 char *ff_vs_msl(const ff_key *k, const vlink *pslink);
 char *ff_ps_msl(const ff_key *k);

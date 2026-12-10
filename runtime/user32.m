@@ -9,7 +9,8 @@
 
 uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
-uint8_t pe2_mouse_press[8];          /* pressed since the last DInput read: a click shorter than one frame is not lost */
+int32_t pe2_mouse_qx, pe2_mouse_qy;   /* filled by the window layer's test clicks only (runtime/w32glue.m) */
+uint8_t pe2_mouse_press[8]; uint32_t pe2_mouse_npress[8];          /* pressed since the last DInput read: a click shorter than one frame is not lost */
 static uint8_t g_vk_press[8];        /* the same for GetAsyncKeyState */
 static double g_rx, g_ry;            /* sub-pixel motion not yet reported */
 static double g_cx, g_cy;            /* cursor in client pixels while the system cursor is decoupled */
@@ -209,7 +210,7 @@ void pe2_pump_events(void) {
                 int down = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown;
                 int b = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp ? 0 :
                         e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseUp ? 1 : (int)(e.buttonNumber > 7 ? 7 : e.buttonNumber);
-                pe2_mouse_btn[b] = down ? 0x80 : 0; if (down) pe2_mouse_press[b] = 0x80;
+                pe2_mouse_btn[b] = down ? 0x80 : 0; if (down) { pe2_mouse_press[b] = 0x80; pe2_mouse_npress[b]++; }
                 uint8_t vk = b == 0 ? 1 : b == 1 ? 2 : 4; pe2_vk[vk] = down ? 0x80 : 0; if (down) g_vk_press[vk] = 1;
                 if (w) {
                     client_point(w, e, &x, &y);

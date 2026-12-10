@@ -5,8 +5,11 @@
  * Metal buffers made directly over low pages. One command buffer per frame; a render pass opens lazily on the first
  * draw or clear for the bound targets and closes when targets change, an upload needs a blit, or the frame ends.
  */
+#import <QuartzCore/QuartzCore.h>
+#import <AppKit/AppKit.h>   /* the gamma ramp follows the application being active */
 #include "d3d9_priv.h"
 #include <pthread.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -18,6 +21,9 @@ __attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> s
 void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
+int pe2_d3d8;   /* set by Direct3DCreate8 (d3d8.m, 32-bit only; the 64-bit build has no Direct3D 8) */
+__attribute__((weak)) void d3d8_vtables(uint32_t *vt) { (void)vt; }
+__attribute__((weak)) uint32_t d3d8_device_vtable(void) { return 0; }
 
 /* ---------------- formats (unsupported packed 16-bit formats are widened to BGRA8 on upload) ---------------- */
 #define SWZ(r, g, b, a) {MTLTextureSwizzle##r, MTLTextureSwizzle##g, MTLTextureSwizzle##b, MTLTextureSwizzle##a}
@@ -96,6 +102,7 @@ static void vtables(void) {
     g_vt[K_QUERY] = vt_make("D3DQuery", QUERY_M, 8, 0, 0, 0, 0);
     g_vt[K_SB] = vt_make("D3DStateBlock", SB_M, 6, 0, 0, 0, 0);
     g_vt[K_SWAP] = vt_make("D3DSwap", SWAP_M, 10, 0, 0, 0, 0);
+    if (pe2_d3d8) d3d8_vtables(g_vt);   /* a Direct3D 8 program: the same objects, with Direct3D 8 method tables (d3d8.m) */
 }
 res *res_new(int kind) {
     vtables();
@@ -319,10 +326,11 @@ static void make_backbuffer(device *d) {
     if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
     set_default_viewport(d);
 }
+static int g_windowed;   /* the device was made (or Reset) windowed: its gamma ramp does nothing */
 COM(IDirect3D9, CreateDevice, 7) {
     @autoreleasepool {
         uint32_t ppv[14]; gp ph = pp_in(ppv, P(a[5])); uint32_t *pp = ppv;
-        fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10]);
+        fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10]); g_windowed = pp[8] != 0;
         device *d = calloc(1, sizeof *d); g_dev = d;
         d->dev = MTLCreateSystemDefaultDevice(); d->q = [d->dev newCommandQueue];
         memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
@@ -339,7 +347,7 @@ COM(IDirect3D9, CreateDevice, 7) {
         make_backbuffer(d);
         state_defaults(d);
         set_default_viewport(d);   /* state_defaults clears the state, and the default viewport is the whole back buffer */
-        if (!g_dev_vt) g_dev_vt = com_vtable("IDirect3DDevice9", DEV_M, 119);
+        if (!g_dev_vt) g_dev_vt = pe2_d3d8 ? d3d8_device_vtable() : com_vtable("IDirect3DDevice9", DEV_M, 119);
         uint32_t *o = com_new(g_dev_vt, 16); d->obj = LO32(o);
         PUTOBJ(a[6], d->obj);
         fprintf(stderr, "d3d: Metal device %s\n", d->dev.name.UTF8String);
@@ -364,8 +372,35 @@ COM(IDirect3DDevice9, SetCursorPosition, 4) { return 0; }
 COM(IDirect3DDevice9, ShowCursor, 2) { return 0; }
 COM(IDirect3DDevice9, GetNumberOfSwapChains, 1) { return 1; }
 COM(IDirect3DDevice9, SetDialogBoxMode, 2) { return D3D_OK; }
-COM(IDirect3DDevice9, SetGammaRamp, 4) { return 0; }
-COM(IDirect3DDevice9, GetGammaRamp, 3) { uint16_t *r = P(a[2]); for (int i = 0; i < 256; i++) r[i] = r[256 + i] = r[512 + i] = i * 257; return 0; }
+/* The gamma ramp (Max Payne's brightness setting) is, as in a full-screen game on Windows, the display's: laid over
+   the display's own calibrated curve while the game is in front, the display's curve back when it is not (and macOS
+   puts it back when the program ends). A windowed device's ramp does nothing, as on Windows. */
+static uint16_t g_ramp[768]; static int g_ramp_set, g_ramp_on; static CGGammaValue g_orig[3][256]; static uint32_t g_norig;
+static void gamma_apply(int on) {
+    CGDirectDisplayID dsp = CGMainDisplayID();
+    if (!g_norig && CGGetDisplayTransferByTable(dsp, 256, g_orig[0], g_orig[1], g_orig[2], &g_norig) != kCGErrorSuccess) g_norig = 0;
+    if (!on || !g_ramp_set || g_norig < 2) { if (g_ramp_on) CGDisplayRestoreColorSyncSettings(); g_ramp_on = 0; return; }
+    CGGammaValue t[3][256];
+    for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) {
+        float x = g_ramp[256 * c + i] / 65535.0f * (g_norig - 1); uint32_t j = (uint32_t)x; if (j >= g_norig - 1) j = g_norig - 2; float f = x - j;
+        t[c][i] = g_orig[c][j] * (1 - f) + g_orig[c][j + 1] * f;
+    }
+    if (CGSetDisplayTransferByTable(dsp, 256, t[0], t[1], t[2]) == kCGErrorSuccess) g_ramp_on = 1;
+}
+COM(IDirect3DDevice9, SetGammaRamp, 4) {
+    if (!a[3]) return 0;
+    memcpy(g_ramp, P(a[3]), sizeof g_ramp); g_ramp_set = 1;
+    static int watching; if (!watching) { watching = 1;
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; gamma_apply(0); }];
+        [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; gamma_apply(1); }];
+        [nc addObserverForName:NSApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { (void)note; gamma_apply(0); }]; }
+    int full = !g_windowed;
+    if (getenv("PE2_GAMMALOG")) fprintf(stderr, "d3d: gamma ramp mid %u top %u (%s)\n", g_ramp[128], g_ramp[255], full ? "applied" : "windowed: ignored");
+    if (full) { if (pthread_main_np()) gamma_apply(NSApp.isActive); else dispatch_async(dispatch_get_main_queue(), ^{ gamma_apply(NSApp.isActive); }); }
+    return 0;
+}
+COM(IDirect3DDevice9, GetGammaRamp, 3) { uint16_t *r = P(a[2]); if (g_ramp_set) memcpy(r, g_ramp, sizeof g_ramp); else for (int i = 0; i < 256; i++) r[i] = r[256 + i] = r[512 + i] = i * 257; return 0; }
 COM(IDirect3DDevice9, GetRasterStatus, 3) { memset(P(a[2]), 0, 8); return D3D_OK; }
 COM(IDirect3DDevice9, SetSoftwareVertexProcessing, 2) { return D3D_OK; }
 COM(IDirect3DDevice9, GetSoftwareVertexProcessing, 1) { return 0; }
@@ -423,10 +458,46 @@ static void dump_frame(device *d, uint64_t n) {
 }
 static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
+/* The frame PE2_DRAWLOG_FRAME logs every draw of. With PE2_DRAWLOG_FRAME=file:<path>, the frame after that file
+   appears (touch <path>; it is removed): for a picture that comes at no frame number known in advance, such as a
+   level start's. The device that presents looks for it, so it is the copy of this code that draws the program. */
+static long g_drawlog_at = -1;
+long pe2_drawlog_frame(void) {
+    static long v = -2;
+    if (v == -2) { const char *e = getenv("PE2_DRAWLOG_FRAME"); v = e ? (strncmp(e, "file:", 5) ? atol(e) : -3) : -1; }
+    return v == -3 ? g_drawlog_at : v;
+}
+static void drawlog_poll(void) {
+    const char *e = getenv("PE2_DRAWLOG_FRAME"); if (!e || strncmp(e, "file:", 5)) return;
+    if (!access(e + 5, F_OK)) { unlink(e + 5); pe2_drawlog_frame(); g_drawlog_at = (long)g_total_frames + 1; fprintf(stderr, "d3d: draw log for frame %ld\n", g_drawlog_at); }
+}
+/* DAISYShowFPS (defaults write <the app's bundle id> DAISYShowFPS -bool YES, or DAISY_FPS=1): frames a second in
+   the bottom right corner, over the game, counted twice a second. */
+static void fps_overlay(device *d) {
+    static int on = -1; static double t0; static unsigned frames; static CATextLayer *tl;
+    if (on < 0) on = (getenv("DAISY_FPS") && atoi(getenv("DAISY_FPS"))) || [NSUserDefaults.standardUserDefaults boolForKey:@"DAISYShowFPS"];
+    if (!on || !d->layer) return;
+    double now = CACurrentMediaTime(); frames++;
+    if (!t0) { t0 = now; return; }
+    if (now - t0 < 0.5) return;
+    NSString *txt = [NSString stringWithFormat:@"%.0f fps", frames / (now - t0)]; frames = 0; t0 = now;
+    CAMetalLayer *ml = d->layer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        if (!tl) { tl = [CATextLayer new]; tl.fontSize = 16; tl.font = (__bridge CFTypeRef)@"Menlo-Bold"; tl.alignmentMode = kCAAlignmentRight;
+            tl.foregroundColor = CGColorGetConstantColor(kCGColorWhite); tl.backgroundColor = CGColorCreateGenericGray(0, 0.45); tl.cornerRadius = 4; tl.zPosition = 1000;
+            [ml addSublayer:tl]; }
+        tl.contentsScale = ml.contentsScale > 0 ? ml.contentsScale : 2;
+        CGRect b = ml.bounds; tl.frame = CGRectMake(b.size.width - 92, 8, 84, 22);   /* layer origin is the bottom left */
+        tl.string = txt;
+        [CATransaction commit];
+    });
+}
 static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
+        drawlog_poll();
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
@@ -452,10 +523,23 @@ static uint32_t present(device *d) {
         d->ring_idx = (d->ring_idx + 1) % 3; d->ring_off = 0;
         wait_for(d, d->ring_use[d->ring_idx]);
         cmd_begin(d);
-        g_frames++;
+        g_frames++; fps_overlay(d);
+        /* A frame is held to the display's rate even when nothing waits for its refresh (display asleep, window
+           hidden): there the drawable comes at once and Max Payne ran at 3,000 frames a second, which changed how
+           it moved its cursor. PE2_NO_VSYNC leaves it unpaced. */
+        {
+            static double last, period; static int novsync = -1;
+            if (novsync < 0) { novsync = getenv("PE2_NO_VSYNC") != 0; CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID()); double hz = m ? CGDisplayModeGetRefreshRate(m) : 0; if (m) CGDisplayModeRelease(m); period = 1.0 / (hz > 1 ? hz : 60); }
+            double t = CACurrentMediaTime();
+            if (!novsync && last && t - last < period * 0.9) { usleep((useconds_t)((period - (t - last)) * 1e6)); t = CACurrentMediaTime(); }
+            last = t;
+        }
         double now = CACurrentMediaTime();
+        static double prev_frame, slowest; if (prev_frame && now - prev_frame > slowest) slowest = now - prev_frame; prev_frame = now;   /* the longest frame: a stall the average hides */
         if (!g_t0) g_t0 = now;
-        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); g_frames = 0; d->draws = 0; g_t0 = now; }
+        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame, slowest %.0f ms\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1), slowest * 1000); slowest = 0;
+            { static const char *wv; static int wi; if (!wi) { wi = 1; wv = getenv("PE2_WATCH"); }   /* PE2_WATCH=addr,addr: program words shown with it */
+              for (const char *q = wv; q && *q;) { char *e; uint32_t ad = (uint32_t)strtoul(q, &e, 16); if (e == q) break; fprintf(stderr, "d3d: watch %#x = %#x\n", ad, *(uint32_t *)P(ad)); q = *e == ',' ? e + 1 : e; } } g_frames = 0; d->draws = 0; g_t0 = now; }
         extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
         pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();
@@ -467,7 +551,7 @@ COM(D3DSwap, Present, 6) { return present(g_dev); }
 COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
     @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;
-    fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", pp[0], pp[1], pp[2], pp[8]);
+    fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", pp[0], pp[1], pp[2], pp[8]); g_windowed = pp[8] != 0;
     cmd_commit(d, 1);
     memcpy(d->pp, pp, 56);
     cmd_begin(d);
@@ -609,6 +693,39 @@ static void blit_copy(device *d, res *src, const int32_t *sr, res *dst, const in
     [be endEncoding];
     dt->gpu_dirty = 1;
 }
+/* Direct3D 8 CopyRects: n rectangles (all of src when n is 0) to points in dst, same format, no scaling. A source the
+   GPU wrote is copied on the GPU; one the program filled through Lock is uploaded from its shadow into dst. */
+uint32_t d3d9_copy_rects(res *src, const int32_t *rects, uint32_t n, res *dst, const int32_t *pts) {
+    device *d = g_dev; if (!src || !dst) return D3DERR_INVALIDCALL;
+    res *st = src->parent, *dt = dst->parent;
+    if (st->fi->mtl != dt->fi->mtl || st->fi->bpp != dt->fi->bpp) { static int w; if (!w++) fprintf(stderr, "d3d: CopyRects between formats %#x -> %#x skipped\n", st->fmt, dt->fmt); return D3DERR_INVALIDCALL; }
+    int32_t whole[4] = {0, 0, (int32_t)src->w, (int32_t)src->h}, zero[2] = {0, 0};
+    if (!n) { rects = whole; n = 1; pts = 0; }
+    for (uint32_t i = 0; i < n; i++) {
+        const int32_t *r = rects + 4 * i, *pt = pts ? pts + 2 * i : (rects == whole ? zero : r);
+        int32_t dr[4] = {pt[0], pt[1], pt[0] + r[2] - r[0], pt[1] + r[3] - r[1]};
+        if (r[2] <= r[0] || r[3] <= r[1]) continue;
+        if (st->gpu_dirty || st->fi->depth) { blit_copy(d, src, r, dst, dr); continue; }
+        uint32_t sp; uint8_t *sm = lock_sub(d, st, src->level, src->face, &sp, 0);
+        int blk = st->fi->block, bx = r[0] / blk, by = r[1] / blk, w = (r[2] - r[0] + blk - 1) / blk, h = (r[3] - r[1] + blk - 1) / blk;
+        uint32_t ow = r[2] - r[0], oh = r[3] - r[1];
+        if ((uint32_t)dr[0] + ow > dst->w) ow = dst->w - dr[0]; if ((uint32_t)dr[1] + oh > dst->h) oh = dst->h - dr[1];
+        if ((int)ow <= 0 || (int)oh <= 0) continue;
+        uint32_t rowb = st->fi->cv ? w * 4 : w * st->fi->bpp;
+        id<MTLBuffer> b = [d->dev newBufferWithLength:rowb * h options:MTLResourceStorageModeShared];
+        for (int y = 0; y < h; y++) {
+            const uint8_t *row = sm + (by + y) * sp + bx * st->fi->bpp;
+            if (st->fi->cv) convert_row(st->fi, row, (uint8_t *)b.contents + y * rowb, w); else memcpy((uint8_t *)b.contents + y * rowb, row, rowb);
+        }
+        enc_end(d); cmd_begin(d);
+        id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
+        [be copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:rowb sourceBytesPerImage:0 sourceSize:MTLSizeMake(blk == 4 ? (ow + 3) & ~3u : ow, blk == 4 ? (oh + 3) & ~3u : oh, 1)
+                 toTexture:dt->tex destinationSlice:dst->face destinationLevel:dst->level destinationOrigin:MTLOriginMake(dr[0], dr[1], 0)];
+        [be endEncoding]; [b release];
+        dt->gpu_dirty = 1;
+    }
+    return D3D_OK;
+}
 COM(IDirect3DDevice9, StretchRect, 6) { @autoreleasepool { DEV; blit_copy(d, R(a[1]), a[2] ? P(a[2]) : 0, R(a[3]), a[4] ? P(a[4]) : 0); return 0; } }
 COM(IDirect3DDevice9, UpdateSurface, 5) {
     @autoreleasepool { DEV; res *s = R(a[1]), *t = R(a[3]);
@@ -650,7 +767,7 @@ COM(IDirect3DDevice9, SetRenderTarget, 3) {
     if (!s && a[1] == 0) return D3DERR_INVALIDCALL;
     if (d->rt[a[1]] != s) { enc_end(d); d->rt[a[1]] = s; }
     if (a[1] == 0) set_default_viewport(d);
-    { extern uint64_t pe2_frame_no(void); static long dl = -2; if (dl == -2) dl = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+    { extern uint64_t pe2_frame_no(void); extern long pe2_drawlog_frame(void); long dl = pe2_drawlog_frame();
       if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "setrt: %u -> %s %ux%u\n", a[1], s ? (s == d->bb ? "BB" : "offscreen") : "none", s ? s->w : 0, s ? s->h : 0); }
     return D3D_OK;
 }
@@ -692,8 +809,40 @@ COM(IDirect3DDevice9, Clear, 7) {
     if (flags & 1) { d->clear_color[0] = ((c >> 16) & 255) / 255.0f; d->clear_color[1] = ((c >> 8) & 255) / 255.0f; d->clear_color[2] = (c & 255) / 255.0f; d->clear_color[3] = (c >> 24) / 255.0f; }
     if (flags & 2) d->clear_z = f_of(a[5]);
     if (flags & 4) d->clear_stencil = a[6];
-    if (a[1]) { static int w; if (!w++) fprintf(stderr, "d3d: Clear with %u rects treated as a full clear\n", a[1]); }
-    { extern uint64_t pe2_frame_no(void); static long dl = -2; if (dl == -2) dl = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+    /* Rectangles: the colour goes into each one (clipped to the viewport) by a copy from a buffer of that colour, and
+       nothing else of the target changes. Max Payne clears its cinematic bars, top and bottom, after drawing the
+       scene: taken as whole-target clears they left the level start black. Depth and stencil with rectangles, and an
+       uncommon target format, are still cleared whole. */
+    if (a[1] && a[2] && (flags & 1) && d->rt[0]) {
+        res *rt = d->rt[0], *pt = rt->parent; MTLPixelFormat pf = pt->tex.pixelFormat; uint32_t px = 0, bpp = 0;
+        uint8_t R = (c >> 16) & 255, G = (c >> 8) & 255, B = c & 255, A = c >> 24;
+        if (pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB) { px = B | G << 8 | R << 16 | (uint32_t)A << 24; bpp = 4; }
+        else if (pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB) { px = R | G << 8 | B << 16 | (uint32_t)A << 24; bpp = 4; }
+        else if (pf == MTLPixelFormatB5G6R5Unorm) { px = (uint32_t)(B >> 3) | (uint32_t)(G >> 2) << 5 | (uint32_t)(R >> 3) << 11; bpp = 2; }
+        if (bpp) {
+            const int32_t *rc = P(a[2]); dstate *s = &d->s;
+            int32_t vx0 = (int32_t)s->vp[0], vy0 = (int32_t)s->vp[1], vx1 = vx0 + (int32_t)s->vp[2], vy1 = vy0 + (int32_t)s->vp[3];
+            if (vx1 > (int32_t)rt->w) vx1 = rt->w; if (vy1 > (int32_t)rt->h) vy1 = rt->h; if (vx0 < 0) vx0 = 0; if (vy0 < 0) vy0 = 0;
+            for (uint32_t i = 0; i < a[1]; i++) {
+                int32_t x0 = rc[4 * i] > vx0 ? rc[4 * i] : vx0, y0 = rc[4 * i + 1] > vy0 ? rc[4 * i + 1] : vy0;
+                int32_t x1 = rc[4 * i + 2] < vx1 ? rc[4 * i + 2] : vx1, y1 = rc[4 * i + 3] < vy1 ? rc[4 * i + 3] : vy1;
+                if (x1 <= x0 || y1 <= y0) continue;
+                uint32_t w = x1 - x0, h = y1 - y0, rowb = w * bpp;
+                id<MTLBuffer> b = [d->dev newBufferWithLength:(NSUInteger)rowb * h options:MTLResourceStorageModeShared];
+                uint8_t *m = b.contents; for (uint32_t k = 0; k < w * h; k++) memcpy(m + k * bpp, &px, bpp);
+                enc_end(d); cmd_begin(d);
+                id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
+                [be copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:rowb sourceBytesPerImage:0 sourceSize:MTLSizeMake(w, h, 1)
+                         toTexture:pt->tex destinationSlice:rt->face destinationLevel:rt->level destinationOrigin:MTLOriginMake(x0, y0, 0)];
+                [be endEncoding]; [b release];
+            }
+            pt->gpu_dirty = 1;
+            d->clear_flags &= ~1u; flags &= ~1u;
+            if (!(flags & 6)) return D3D_OK;   /* the colour was all: the next draw goes on over what is there */
+        }
+    }
+    if (a[1]) { static int w; if (!w++) fprintf(stderr, "d3d: Clear with %u rects: depth/stencil (or this target's format) cleared whole\n", a[1]); }
+    { extern uint64_t pe2_frame_no(void); extern long pe2_drawlog_frame(void); long dl = pe2_drawlog_frame();
       if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "clear: flags %u color %08x rt %s %ux%u\n", a[3], c, d->rt[0] == d->bb ? "BB" : "offscreen", d->rt[0]->w, d->rt[0]->h); }
     begin_pass(d);
     return D3D_OK; }
@@ -724,10 +873,12 @@ COM(IDirect3DDevice9, SetScissorRect, 2) { DEV; memcpy(ST(d)->scissor, P(a[1]), 
 COM(IDirect3DDevice9, GetScissorRect, 2) { DEV; memcpy(P(a[1]), d->s.scissor, 16); return 0; }
 COM(IDirect3DDevice9, SetMaterial, 2) { DEV; memcpy(ST(d)->material, P(a[1]), 68); if (MK(d)) MK(d)->material = 1; return 0; }
 COM(IDirect3DDevice9, GetMaterial, 2) { DEV; memcpy(P(a[1]), d->s.material, 68); return 0; }
-COM(IDirect3DDevice9, SetLight, 3) { return 0; }
-COM(IDirect3DDevice9, GetLight, 3) { memset(P(a[2]), 0, 104); return 0; }
-COM(IDirect3DDevice9, LightEnable, 3) { return 0; }
-COM(IDirect3DDevice9, GetLightEnable, 3) { *(uint32_t *)P(a[2]) = 0; return 0; }
+/* lights 0-7, which the fixed-function vertex shader lights with (runtime/d3d9_ff.c); a higher index is accepted and
+   not drawn with (no game of the period lit a vertex with more than eight) */
+COM(IDirect3DDevice9, SetLight, 3) { DEV; if (a[1] < 8) { memcpy(ST(d)->light[a[1]], P(a[2]), 104); if (MK(d)) MK(d)->light[a[1]] = 1; } return 0; }
+COM(IDirect3DDevice9, GetLight, 3) { DEV; if (a[1] < 8) memcpy(P(a[2]), d->s.light[a[1]], 104); else memset(P(a[2]), 0, 104); return 0; }
+COM(IDirect3DDevice9, LightEnable, 3) { DEV; if (a[1] < 8) { ST(d)->light_on[a[1]] = a[2] != 0; if (MK(d)) MK(d)->light[a[1]] = 1; } return 0; }
+COM(IDirect3DDevice9, GetLightEnable, 3) { DEV; *(uint32_t *)P(a[2]) = a[1] < 8 && d->s.light_on[a[1]] ? 1 : 0; return 0; }
 COM(IDirect3DDevice9, SetClipPlane, 3) { DEV; if (a[1] < 6) { memcpy(ST(d)->clip[a[1]], P(a[2]), 16); if (MK(d)) MK(d)->clip[a[1]] = 1; } return 0; }
 COM(IDirect3DDevice9, GetClipPlane, 3) { DEV; if (a[1] < 6) memcpy(P(a[2]), d->s.clip[a[1]], 16); return 0; }
 COM(IDirect3DDevice9, SetStreamSource, 5) {
@@ -785,6 +936,7 @@ static void sb_apply(device *d, sblock *b, int capture) {
     if (m->vp) { memcpy(dst->vp, src->vp, sizeof dst->vp); memcpy(dst->vpz, src->vpz, 8); }
     if (m->scissor) memcpy(dst->scissor, src->scissor, 16);
     if (m->material) memcpy(dst->material, src->material, 68);
+    for (int i = 0; i < 8; i++) if (m->light[i]) { memcpy(dst->light[i], src->light[i], 104); dst->light_on[i] = src->light_on[i]; }
 }
 COM(IDirect3DDevice9, CreateStateBlock, 3) {
     DEV; res *r = res_new(K_SB); sblock *b = calloc(1, sizeof *b); r->sb = b;

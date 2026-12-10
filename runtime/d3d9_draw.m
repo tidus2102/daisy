@@ -1,6 +1,8 @@
 /* D3D9 draws on Metal: pipeline objects built from the D3D state (vertex declaration, shaders or fixed function,
  * blend, targets), depth-stencil and sampler state caches, constant upload and the draw calls themselves. */
 #include "d3d9_priv.h"
+#include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -118,19 +120,44 @@ static id<MTLLibrary> g_aot; static int g_aot_tried; static id<MTLDevice> g_srcd
 /* A program converted on a Mac without the Metal compiler carries its shaders as Metal source instead of a compiled
    library: one file per function in Resources/<library>-src, written when it was converted. The system compiles
    each on first use. Nothing is translated here: the source is already Metal. */
+static NSMutableDictionary *g_seen; static pthread_mutex_t g_seen_m = PTHREAD_MUTEX_INITIALIZER;   /* functions compiled from source, by name */
+static id<MTLFunction> compile_source(NSString *name, NSString *src) {
+    MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO; NSError *e = nil;   /* as the library build: no fast math */
+    id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; id<MTLFunction> f = [l newFunctionWithName:name]; [l release]; [o release];   /* the function keeps its library */
+    if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
+    return f;
+}
+/* The shaders this program met in earlier runs (the learn folder) are compiled on a background thread as it starts,
+   so a draw seldom waits for one: each took tens of milliseconds the first time it was drawn, a hitch when turning
+   to a new scene or firing. */
+static void prewarm_sources(void) {
+    const char *dir = learn_dir(); if (!dir || !g_srcdev) return;
+    NSString *ds = [NSString stringWithUTF8String:dir];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+        unsigned n = 0; double t0 = CACurrentMediaTime();
+        for (NSString *fn in [NSFileManager.defaultManager contentsOfDirectoryAtPath:ds error:nil]) { @autoreleasepool {
+            if (![fn hasSuffix:@".metal"]) continue;
+            NSString *name = [fn stringByDeletingPathExtension];
+            pthread_mutex_lock(&g_seen_m); int have = g_seen[name] != nil; pthread_mutex_unlock(&g_seen_m); if (have) continue;
+            NSString *src = [NSString stringWithContentsOfFile:[ds stringByAppendingPathComponent:fn] encoding:NSUTF8StringEncoding error:nil]; if (!src) continue;
+            id<MTLFunction> f = compile_source(name, src); if (!f) continue;
+            pthread_mutex_lock(&g_seen_m); if (!g_seen[name]) g_seen[name] = f; pthread_mutex_unlock(&g_seen_m); [f release]; n++;
+        } }
+        fprintf(stderr, "d3d: %u shaders made ready in %.1f s\n", n, CACurrentMediaTime() - t0);
+    } });
+}
 static id<MTLFunction> source_function(NSString *name) {
-    static NSMutableDictionary *seen; if (!seen) seen = [NSMutableDictionary new];
-    id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : [c retain];   /* the caller owns what it gets and releases it; the cache keeps its own reference */
+    pthread_mutex_lock(&g_seen_m); if (!g_seen) g_seen = [NSMutableDictionary new];
+    id c = g_seen[name]; if (c) { c = c == (id)NSNull.null ? nil : [c retain]; pthread_mutex_unlock(&g_seen_m); return c; }   /* the caller owns what it gets and releases it; the cache keeps its own reference */
+    pthread_mutex_unlock(&g_seen_m);
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"metal" inDirectory:SHADERLIB @"-src"]; id<MTLFunction> f = nil;
     if (!p && learn_dir()) { p = [NSString stringWithFormat:@"%s/%@.metal", learn_dir(), name]; if (access(p.fileSystemRepresentation, R_OK)) p = nil; }
     NSString *src = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
     if (src) {
         if (!g_srcdev) g_srcdev = MTLCreateSystemDefaultDevice();
-        MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO; NSError *e = nil;   /* as the library build: no fast math */
-        id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name]; [l release]; [o release];   /* the function keeps its library */
-        if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
+        f = compile_source(name, src);
     }
-    if (f || src) seen[name] = f ?: (id)NSNull.null;   /* a name with no source yet may get one (make_source) */
+    if (f || src) { pthread_mutex_lock(&g_seen_m); if (!g_seen) g_seen = [NSMutableDictionary new]; g_seen[name] = f ?: (id)NSNull.null; pthread_mutex_unlock(&g_seen_m); }   /* a name with no source yet may get one (make_source) */
     return f;
 }
 /* A shader the program has not used before: its recipe (learn) is turned into Metal source by the converter's shader
@@ -159,6 +186,8 @@ static void load_library(device *d) {
     id<MTLDevice> dev = d ? d->dev : MTLCreateSystemDefaultDevice();
     if (p) g_aot = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
     fprintf(stderr, "d3d: shader library %s (%lu functions)\n", g_aot ? "loaded" : "NOT FOUND", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
+    if (!g_srcdev) g_srcdev = dev;
+    prewarm_sources();
 }
 static void learn(const char *name, uint32_t kind, const shader_key *k, const vlink *l, const ff_key *f, const uint32_t *code, uint32_t n) {
     const char *dir = learn_dir(); if (!dir) return;
@@ -195,7 +224,9 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     { id<MTLFunction> f = make_source(name); if (!f) report_missing(name); return f; }
 }
 static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
-    struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
+    struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key);
+    if (ps) { key.f.nstages = f->nstages; key.f.num_rt = f->num_rt; memcpy(key.f.st, f->st, sizeof f->st); }   /* all ff_ps_msl reads: one pixel shader whatever the lights or vertex layout */
+    else { key.f = *f; key.l = *link; }
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
     id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
     if (!fn) fn = source_function([NSString stringWithUTF8String:name]);
@@ -211,6 +242,14 @@ void d3d_harvest_shader(res *sh) {
     if (g_aot && [g_aot.functionNames containsObject:[NSString stringWithUTF8String:name]]) return;
     if ([[NSBundle mainBundle] pathForResource:[NSString stringWithUTF8String:name] ofType:@"metal" inDirectory:SHADERLIB @"-src"]) return;   /* carried as source */
     vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
+}
+/* The lights that are on, packed by type (point, spot, directional) whatever slots the program put them in: Max Payne
+   moves its muzzle flashes and lamps between slots, and each new pattern of slots was a new shader made mid-game (217
+   of them in the Tutorial). src[i] is the slot packed light i comes from. Their sum does not depend on the order. */
+static void light_order(const dstate *s, uint8_t type[8], int src[8]) {
+    int n = 0; memset(type, 0, 8);
+    for (uint32_t t = 1; t <= 3; t++) for (int i = 0; i < 8; i++) if (s->light_on[i] && *(const uint32_t *)s->light[i] == t) { type[n] = (uint8_t)t; src[n++] = i; }
+    for (int i = n; i < 8; i++) src[i] = -1;
 }
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
     NSData *key = [NSData dataWithBytes:k length:sizeof *k];
@@ -374,7 +413,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     (void)min_index; (void)num_verts;
     if (!count || prim < 1 || prim > 6) return D3D_OK;
     extern uint64_t pe2_frame_no(void);
-    static long drawlog = -2; if (drawlog == -2) drawlog = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+    extern long pe2_drawlog_frame(void); long drawlog = pe2_drawlog_frame();
     static int trd = -1; if (trd < 0) trd = getenv("PE2_TRACE_D3D") != 0;
     make_dummies(d);
     dstate *s = &d->s;
@@ -438,6 +477,14 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             else if (el[e].usage == 5 && el[e].index < 8) { f->attr_tex[el[e].index] = 10 + el[e].index; f->texdim[el[e].index] = el[e].type + 1; }
         }
         f->lighting = s->rs[137] && f->attr_normal >= 0;
+        if (f->lighting) {
+            { int src[8]; light_order(s, f->light_type, src); }
+            /* D3DRS_COLORVERTEX takes the material's colours from the vertex where the source names a colour it has */
+            static const int srs[4] = {145, 147, 146, 148};   /* DIFFUSE, AMBIENT, SPECULAR, EMISSIVE MATERIALSOURCE */
+            for (int i = 0; i < 4; i++) { uint32_t v = s->rs[141] ? s->rs[srs[i]] : 0;
+                f->matsrc[i] = (v == 1 && f->attr_diffuse >= 0) ? 1 : (v == 2 && f->attr_specular >= 0) ? 2 : 0; }
+            f->specular = s->rs[29] != 0;
+        }
         f->points = points; f->num_rt = nrt;
     }
     uint32_t *rs = s->rs;
@@ -514,12 +561,32 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             [e setVertexBytes:s->vsi length:sizeof s->vsi atIndex:1];
             [e setVertexBytes:s->vsb length:sizeof s->vsb atIndex:2];
         } else {
-            float C[64][4]; memset(C, 0, sizeof C);
+            float C[104][4]; memset(C, 0, sizeof C);
             float wv[16], wvp[16]; mat_mul(s->xf[256], s->xf[2], wv); mat_mul(wv, s->xf[3], wvp);
             for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) C[j][i] = wvp[i * 4 + j];
             for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) C[4 + j][i] = wv[i * 4 + j];
             C[8][0] = s->vp[0]; C[8][1] = s->vp[1]; C[8][2] = s->vp[2]; C[8][3] = s->vp[3];
             memcpy(C[10], s->material, 16); argb(rs[139], C[11]); argb(rs[60], C[12]);
+            if (k.ff.lighting) {
+                /* the lights in view space (runtime/d3d9_ff.c lights there): C[48 + 6i] diffuse (w unused), specular
+                   (w cos theta/2), ambient (w cos phi/2), position and range, direction and falloff, attenuation;
+                   C[96..99] the material's ambient, specular, emissive and power */
+                const float *V = s->xf[2];
+                uint8_t lt[8]; int src[8]; light_order(s, lt, src);
+                for (int i = 0; i < 8; i++) {
+                    if (!k.ff.light_type[i] || src[i] < 0) continue;
+                    const float *L = s->light[src[i]]; float (*c)[4] = C + 48 + 6 * i;
+                    memcpy(c[0], L + 1, 16); memcpy(c[1], L + 5, 16); memcpy(c[2], L + 9, 16);
+                    for (int j = 0; j < 3; j++) {
+                        c[3][j] = L[13] * V[j] + L[14] * V[4 + j] + L[15] * V[8 + j] + V[12 + j];
+                        c[4][j] = L[16] * V[j] + L[17] * V[4 + j] + L[18] * V[8 + j];
+                    }
+                    float n = sqrtf(c[4][0] * c[4][0] + c[4][1] * c[4][1] + c[4][2] * c[4][2]); if (n > 0) for (int j = 0; j < 3; j++) c[4][j] /= n;
+                    c[3][3] = L[19]; c[4][3] = L[20]; c[5][0] = L[21]; c[5][1] = L[22]; c[5][2] = L[23];
+                    c[1][3] = cosf(L[24] * 0.5f); c[2][3] = cosf(L[25] * 0.5f);
+                }
+                memcpy(C[96], s->material + 4, 16); memcpy(C[97], s->material + 8, 16); memcpy(C[98], s->material + 12, 16); C[99][0] = s->material[16];
+            }
             for (int st = 0; st < 8; st++) { const float *m = s->xf[16 + st]; for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) C[16 + 4 * st + j][i] = m[i * 4 + j]; }
             [e setVertexBytes:C length:sizeof C atIndex:0];
             [e setFragmentBytes:C length:sizeof C atIndex:0];
@@ -585,6 +652,11 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             if (texlog) { res *t = R(s->tex[0]); fprintf(stderr, " | levels %u pool %u usage %#x dirty %u", t->levels, t->pool, t->usage, t->gpu_dirty);
                 for (uint32_t l = 0; l < t->levels && l < 12; l++) { uint8_t *sh = t->shadow[l]; uint32_t nz = 0, n = sh ? t->pitch[l] * 4 : 0; for (uint32_t q = 0; q < n; q++) nz += sh[q] != 0; fprintf(stderr, " L%u:%s%u", l, sh ? "" : "none/", nz); } }
             if (!ps) fprintf(stderr, " | ff c0 %u/%u/%u a0 %u", s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4]);
+            if (!ps) { for (int st = 1; st < 8 && s->tss[st - 1][1] != 1; st++) fprintf(stderr, " c%d %u/%u/%u a%d %u/%u/%u ti%u", st, s->tss[st][1], s->tss[st][2], s->tss[st][3], st, s->tss[st][4], s->tss[st][5], s->tss[st][6], s->tss[st][11]);
+                fprintf(stderr, " | lit %u amb %08x cv %u src %u/%u/%u/%u spec %u mat d %.2f,%.2f,%.2f,%.2f a %.2f,%.2f,%.2f e %.2f,%.2f,%.2f", s->rs[137], s->rs[139], s->rs[141], s->rs[145], s->rs[147], s->rs[146], s->rs[148], s->rs[29],
+                        s->material[0], s->material[1], s->material[2], s->material[3], s->material[4], s->material[5], s->material[6], s->material[12], s->material[13], s->material[14]);
+                for (int i = 0; i < 8; i++) if (s->light_on[i]) fprintf(stderr, " L%d t%u d %.2f,%.2f,%.2f a %.2f,%.2f,%.2f dir %.2f,%.2f,%.2f r %.0f att %.2f/%.3f/%.4f", i, *(uint32_t *)s->light[i],
+                        s->light[i][1], s->light[i][2], s->light[i][3], s->light[i][9], s->light[i][10], s->light[i][11], s->light[i][16], s->light[i][17], s->light[i][18], s->light[i][19], s->light[i][21], s->light[i][22], s->light[i][23]); }
             fprintf(stderr, " | %s", d->rt[0] == d->bb ? "BB" : "offscreen");
             if (vs) fprintf(stderr, " | vsname vs_%016llx", fnv64(vs->code, 4 * vs->ncode));
             if (ps) fprintf(stderr, " psname ps_%016llx", fnv64(ps->code, 4 * ps->ncode));
@@ -595,7 +667,13 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             { res *vb0 = R(s->stream[0]); if (vb0 && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
             /* first vertex of stream 0 as floats, and the declaration */
             res *vb = R(s->stream[0]);
-            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
+            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]);
+                if (!vs && !k.ff.fvf_pos) { float wv[16], m[16], c[4]; mat_mul(s->xf[256], s->xf[2], wv); mat_mul(wv, s->xf[3], m);   /* where it lands: clip space */
+                    for (int j = 0; j < 4; j++) c[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + m[12 + j];
+                    fprintf(stderr, " clip %.3g %.3g %.3g %.3g ndc %.3g %.3g %.3g", c[0], c[1], c[2], c[3], c[0] / c[3], c[1] / c[3], c[2] / c[3]);
+                    static uint64_t shown; if (shown != pe2_frame_no()) { shown = pe2_frame_no();   /* the frame's matrices, once */
+                        const char *nm[3] = {"world", "view", "proj"}; const float *mm[3] = {s->xf[256], s->xf[2], s->xf[3]};
+                        for (int q = 0; q < 3; q++) { fprintf(stderr, "\n  %s", nm[q]); for (int j = 0; j < 16; j++) fprintf(stderr, "%s%.4g", j % 4 ? " " : " | ", mm[q][j]); } } } }
             for (int x = 0; x < nel; x++) fprintf(stderr, " [s%u o%u t%u u%u.%u]", el[x].stream, el[x].offset, el[x].type, el[x].usage, el[x].index);
             fprintf(stderr, "\n");
         }

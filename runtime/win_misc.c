@@ -176,7 +176,17 @@ static char *key_path(uint32_t h, const char *sub) {
 /* The values Steam sets on Windows, given by the Steam bridge (steam32.c) when the game has one; weak: answer none */
 __attribute__((weak)) int pe2_steam_regkey(const char *k) { return 0; }
 __attribute__((weak)) int pe2_steam_regval(int key, const char *name, uint32_t *type, uint8_t *buf, uint32_t *len) { return 2; }
-static int key_exists(const char *k) { for (uint32_t i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) return 1; return pe2_steam_regkey(k) != 0; }
+/* A key exists when it was created or imported, when a key below it was (its parents exist with it), and always for
+   the roots' Software keys, which every Windows has: MFC's CWinApp opens HKEY_CURRENT_USER\Software before it creates
+   the program's own key under it, and with that refused, Max Payne kept no settings and offered no game level. */
+static int key_exists(const char *k) {
+    static const char *always[] = {"hkey_current_user\\software", "hkey_local_machine\\software", "hkey_classes_root",
+                                   "hkey_current_user", "hkey_local_machine", "hkey_users"};
+    for (size_t i = 0; i < sizeof always / sizeof *always; i++) if (!strcmp(always[i], k)) return 1;
+    size_t n = strlen(k);
+    for (uint32_t i = 0; i < g_nkeys; i++) if (!strncmp(g_keys[i], k, n) && (!g_keys[i][n] || g_keys[i][n] == '\\')) return 1;
+    return pe2_steam_regkey(k) != 0;
+}
 NATIVE(advapi32, RegOpenKeyExA, 5) {
     pthread_mutex_lock(&g_rl); reg_load();
     char *k = key_path(a[0], P(a[1])); int ok = k && key_exists(k);
@@ -229,6 +239,14 @@ NATIVE(advapi32, RegSetValueExA, 6) {
     if (!v && g_nrv < 4096) { v = &g_rv[g_nrv++]; v->key = k; v->name = lower_dup(a[1] ? (char *)P(a[1]) : ""); } else free(k);
     if (v) { free(v->data); v->type = a[3]; v->len = a[5]; v->data = malloc(a[5] + 1); memcpy(v->data, P(a[4]), a[5]); v->data[a[5]] = 0; reg_save(); }
     pthread_mutex_unlock(&g_rl); return 0;
+}
+/* RegSetValueA(key, subkey, REG_SZ, data, len): the default value of the subkey, which is made if missing */
+NATIVE(advapi32, RegSetValueA, 5) {
+    uint32_t *hk = lo_alloc(4, 1), h = a[0], r = 0;
+    if (a[1] && *(char *)P(a[1])) { uint32_t b[9] = {a[0], a[1], 0, 0, 0, 0xf003f, 0, A32(hk), 0}; r = (uint32_t)n_advapi32_RegCreateKeyExA(b); h = *hk; }
+    if (!r) { const char *d = a[3] ? (const char *)P(a[3]) : ""; char *e = lo_strdup(""); uint32_t b[6] = {h, A32(e), 0, 1, a[3], (uint32_t)strlen(d) + 1}; r = (uint32_t)n_advapi32_RegSetValueExA(b); lo_free(e); }
+    if (h != a[0]) { uint32_t b[1] = {h}; n_advapi32_RegCloseKey(b); }
+    lo_free(hk); return r;
 }
 static uint32_t val_delete(uint32_t h, const char *name) {
     pthread_mutex_lock(&g_rl); reg_load();

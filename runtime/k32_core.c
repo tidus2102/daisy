@@ -628,19 +628,35 @@ NATIVE(kernel32, RemoveVectoredExceptionHandler, 1) {
 NATIVE(kernel32, AddVectoredContinueHandler, 2) { return a[1]; }
 NATIVE(kernel32, RemoveVectoredContinueHandler, 1) { return 1; }
 NATIVE(user32, DisableProcessWindowsGhosting, 0) { return 0; }
+/* The records a handler is given (exception record, context, dispatcher context) must be in memory the program can
+   address. On Windows they sit on the thread's stack; here a native's own stack is outside the program's 4 GB window
+   on arm64 (a handler read them at a host address, raised again and never returned). Each thread has a small ring of
+   slots in low memory: nested exceptions each get their own, and a handler that unwinds past this call (a C++ catch)
+   leaves nothing behind. Slot: record [0..19], EXCEPTION_POINTERS [20..21], dispatcher context [22], context [24..203]. */
+static uint32_t *exc_slot(void) {
+    static __thread uint32_t *ring; static __thread unsigned k;
+    if (!ring) ring = lo_alloc(16 * 1024, 1);
+    uint32_t *p = ring + (k++ % 16) * 256; memset(p, 0, 1024); return p;
+}
 NATIVE(kernel32, RaiseException, 4) {
-    uint32_t rec[20] = {0}, ctx[180] = {0}, disp = 0;
+    uint32_t *sl = exc_slot(), *rec = sl, *ctx = sl + 24, *ptrs = sl + 20, *disp = sl + 22;
     rec[0] = a[0]; rec[1] = a[1] & 1; rec[4] = a[2] > 15 ? 15 : a[2];
     for (uint32_t i = 0; i < rec[4]; i++) rec[5 + i] = ((uint32_t *)P(a[3]))[i];
     ctx[0] = 0x10007;
     if (trace()) fprintf(stderr, "pe2: RaiseException %#x\n", a[0]);
+    /* a C++ throw (MSVC: params magic, object, ThrowInfo): name the thrown type and show text the object holds */
+    if (trace() && a[0] == 0xe06d7363 && rec[4] >= 3 && rec[7]) {
+        const uint32_t *ti = P(rec[7]), *cta = ti[3] ? P(ti[3]) : 0;
+        if (cta && cta[0] && cta[1]) { const uint32_t *ct = P(cta[1]); if (ct[1]) fprintf(stderr, "pe2:   C++ %s\n", (const char *)P(ct[1] + 8)); }
+        if (rec[6]) { const uint32_t *o = P(rec[6]); for (int i = 0; i < 4; i++) { uint32_t q = o[i]; if (q > 0x10000 && q < 0x80000000u) { const char *t = P(q); int k = 0; while (k < 120 && t[k] >= 32 && t[k] < 127) k++; if (k > 3) fprintf(stderr, "pe2:   object +%d: \"%.*s\"\n", 4 * i, k, t); } } }
+    }
     uint32_t veh[16]; pthread_mutex_lock(&g_veh32_m); int nv = g_nveh32; memcpy(veh, g_veh32, sizeof veh); pthread_mutex_unlock(&g_veh32_m);
     for (int i = 0; i < nv; i++) {   /* EXCEPTION_POINTERS; -1 = EXCEPTION_CONTINUE_EXECUTION */
-        uint32_t ptrs[2] = {A32(rec), A32(ctx)}, arg = A32(ptrs);
+        ptrs[0] = A32(rec); ptrs[1] = A32(ctx); uint32_t arg = A32(ptrs);
         if ((int32_t)(uint32_t)pe2_callback(veh[i], &arg, 1) == -1) return 0;
     }
     for (uint32_t f = *teb32(TEB_SEH); f != 0xffffffff && f; f = ((uint32_t *)P(f))[0]) {
-        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
         uint32_t r = (uint32_t)pe2_callback(((uint32_t *)P(f))[1], args, 4);
         if (r == 0) return 0;           /* ExceptionContinueExecution */
         if (r != 1) break;              /* nested / collided: give up */
@@ -649,13 +665,13 @@ NATIVE(kernel32, RaiseException, 4) {
     fflush(0); _exit(74);
 }
 NATIVE(kernel32, RtlUnwind, 4) {
-    uint32_t rec_local[20] = {0}, ctx[180] = {0}, disp = 0;
-    uint32_t *rec = a[2] ? P(a[2]) : rec_local;
+    uint32_t *sl = exc_slot(), *ctx = sl + 24, *disp = sl + 22;
+    uint32_t *rec = a[2] ? P(a[2]) : sl;
     if (!a[2]) rec[0] = 0xc0000027;
     rec[1] |= a[0] ? 2 : 6;            /* EXCEPTION_UNWINDING (| EXIT_UNWIND) */
     uint32_t f = *teb32(TEB_SEH);
     while (f != 0xffffffff && f && f != a[0]) {
-        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(disp)};
         pe2_callback(((uint32_t *)P(f))[1], args, 4);
         f = ((uint32_t *)P(f))[0];
         *teb32(TEB_SEH) = f;

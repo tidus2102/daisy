@@ -102,40 +102,90 @@ static void poschanged(w64win *w) { uint8_t b[40] = {0}; memcpy(b, &w, 8); int32
 static w64win *of(NSWindow *n) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->win == n) return g_w[i]; return 0; }
 static int g_app; static unichar g_chars; static uint16_t g_typed[128];
 /* W64_CLICK="secs:x,y secs:x,y": clicks in the window's client area, for test runs */
-static void autoclick(void) { static const char *c; static int init; static double t0; if (!init) { init = 1; c = getenv("W64_CLICK"); t0 = CFAbsoluteTimeGetCurrent(); } if (!c || !*c) return;
-    int s, x, y, n = 0; if (sscanf(c, "%d:%d,%d %n", &s, &x, &y, &n) != 3) { c = 0; return; } double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus; if (t < s || !w || !w->win) return; static int st; static double tn; if (t < tn) return;
+__attribute__((weak)) int pe2_mouse_queued(void);
+static const char *g_ac_c, *g_ak_c; static double g_ac_t0, g_ak_t0; static int g_ac_new, g_ak_new;
+/* W64_CTL=<file>: while the program runs, a file written there is read and removed; "click <W64_CLICK list>" or
+   "keys <W64_KEYS list>" starts that list, its times counted from then (a test steps through a game as it goes) */
+static void autoctl(void) {
+    static const char *f; static int init; static double next; if (!init) { init = 1; f = getenv("W64_CTL"); } if (!f) return;
+    double now = CFAbsoluteTimeGetCurrent(); if (now < next) return; next = now + .25;
+    FILE *fp = fopen(f, "r"); if (!fp) return; static char buf[4096]; size_t n = fread(buf, 1, sizeof buf - 1, fp); fclose(fp); unlink(f); buf[n] = 0;
+    while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = 0;
+    char *b = strdup(buf);   /* kept: the list is read as it goes */
+    if (!strncmp(b, "click ", 6)) { g_ac_c = b + 6; g_ac_t0 = now; g_ac_new = 1; } else if (!strncmp(b, "keys ", 5)) { g_ak_c = b + 5; g_ak_t0 = now; g_ak_new = 1; }
+}
+static void autoclick(void) { static int init; if (!init) { init = 1; g_ac_c = getenv("W64_CLICK"); g_ac_t0 = CFAbsoluteTimeGetCurrent(); }
+    const char *c = g_ac_c; double t0 = g_ac_t0; if (!c || !*c) return;
+    /* "w5:468,25": a plain window click, without the game-cursor motion below (a dialog, whose event loop is slow) */
+    int win = *c == 'w', mv = *c == 'm', s, x, y, n = 0; if (sscanf(c + (win | mv), "%d:%d,%d %n", &s, &x, &y, &n) != 3) { g_ac_c = 0; return; } n += win | mv; double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus;
+    /* the newest visible window: a modal dialog over a hidden frame (Max Payne's start-up box) is what a person clicks */
+    for (int i = g_nw; i-- > 0;) if (g_w[i] && g_w[i]->win && g_w[i]->win.isVisible) { w = g_w[i]; break; }
+    static int st; static double tn; if (g_ac_new) { g_ac_new = 0; st = 0; tn = 0; }
+    if (t < s || !w || !w->win) return; if (t < tn) return;
     NSRect f = w->win.contentView.bounds; NSPoint p = {x, f.size.height - y}, g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, w64_screen().height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
-    if (!st) CGWarpMouseCursorPosition(q); [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
-    tn = t + .3; if (++st == 4) { st = 0; c += n; } }
+    if (!st) CGWarpMouseCursorPosition(q);
+    /* a game that follows DirectInput motion (Max Payne's menu cursor) gets it too, in separate frames: far up and left
+       to pin its cursor in the corner, then over to (x, y) in its own pixels */
+    if (w64_input_tap && st < 2 && !win) {
+        /* queued in the DirectInput layer, which hands the game one pixel of it each read (kind 4), so no read is a
+           big, accelerated move; the click waits for it to arrive */
+        if (!st) { w64_input_tap(2, -4000, -4000); w64_input_tap(4, x, y); }
+        else if (pe2_mouse_queued && pe2_mouse_queued()) { tn = t + .05; return; }
+    }
+    [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
+    tn = t + .3; if (++st == (mv ? 2 : 4)) { st = 0; g_ac_c = c + n; } }   /* "m": moves there, no click (a hover) */
+/* W64_KEYS="secs:key secs:key": presses and releases a key in the newest visible window, for test runs. A key is a
+   Mac key code or one of the names below; "key*2.5" holds it 2.5 seconds; the events go through the queue as a person's typing does. */
+static void autokeys(void) {
+    static int init, st; static double tn; if (!init) { init = 1; g_ak_c = getenv("W64_KEYS"); g_ak_t0 = CFAbsoluteTimeGetCurrent(); }
+    if (g_ak_new) { g_ak_new = 0; st = 0; tn = 0; }
+    const char *c = g_ak_c; double t0 = g_ak_t0; if (!c || !*c) return;
+    double s, hold = .15; char k[16]; int n = 0; if (sscanf(c, "%lf:%15[^ *]%n", &s, k, &n) != 2) { g_ak_c = 0; return; }
+    { int m = 0; if (c[n] == '*' && sscanf(c + n + 1, "%lf%n", &hold, &m) == 1) n += 1 + m; while (c[n] == ' ') n++; }   /* key*seconds: held that long */
+    double t = CFAbsoluteTimeGetCurrent() - t0; if (t < s || t < tn) return;
+    w64win *w = g_focus; for (int i = g_nw; i-- > 0;) if (g_w[i] && g_w[i]->win && g_w[i]->win.isVisible) { w = g_w[i]; break; }
+    if (!w || !w->win) return;
+    static const struct { const char *n; uint16_t code; } names[] = {{"enter", 36}, {"esc", 53}, {"space", 49}, {"tab", 48}, {"up", 126}, {"down", 125},
+        {"left", 123}, {"right", 124}, {"w", 13}, {"a", 0}, {"s", 1}, {"d", 2}, {"e", 14}, {"r", 15}, {"f1", 122}, {"f5", 96}, {"f9", 101}};
+    uint16_t code = (uint16_t)atoi(k); for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!strcmp(k, names[i].n)) code = names[i].code;
+    NSEvent *e = [NSEvent keyEventWithType:st ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber
+                                   context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:code];
+    [NSApp postEvent:e atStart:NO];
+    tn = t + (st ? .15 : hold); if (++st == 2) { st = 0; g_ak_c = c + n; }
+}
 /* The mouse is the game's only while it is the active app and the player has not reached for Command, as with a Mac
    game: switching away (Cmd-Tab, a click on another app) or holding Command gives the pointer back, and a click in the
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
-static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+static int g_clip, g_letgo, g_cursor_hidden, g_dicap; static volatile int g_owned = 1;
 /* A program's hidden cursor (ShowCursor(FALSE)) is hidden over its window's picture only: a game shown in a window
    (w64_game_frame) hid the pointer over its title bar and the whole desktop, so it could not be moved or closed.
    A pointer the game holds (ClipCursor) stays hidden wherever it is. Main thread; checked with every event batch. */
 static void cursor_track(int own) {
-    int in = g_clip; if (!in) { NSWindow *kw = NSApp.keyWindow; if (kw && of(kw)) in = NSPointInRect([NSEvent mouseLocation], [kw contentRectForFrameRect:kw.frame]); }
-    int hide = own && g_hide && in; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+    int in = g_clip || g_dicap; if (!in) { NSWindow *kw = NSApp.keyWindow; if (kw && of(kw)) in = NSPointInRect([NSEvent mouseLocation], [kw contentRectForFrameRect:kw.frame]); }
+    int hide = own && (g_hide || g_dicap) && in; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
-    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
+    CGAssociateMouseAndMouseCursorPosition(!(own && (g_clip || g_dicap)));
     cursor_track(own);
 }
+/* DirectInput's mouse taken exclusively (runtime/client_misc.c Acquire): on Windows the pointer disappears and only
+   the game's own cursor moves, by the motion it reads. Max Payne's menu cursor and the Mac pointer drifted apart,
+   both shown. Held as a ClipCursor is: hidden, kept still, given back with Command or when the app is left. */
+void w64_mouse_capture(int on) { on = on != 0; if (on == g_dicap) return; g_dicap = on; on_main(^{ mouse_apply(); }); }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); }];
     [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
 }
 static void events(int wait) {
-    @autoreleasepool { autoclick(); mouse_watch(); cursor_track(g_owned); NSEvent *e; NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:0.5] : nil;
+    @autoreleasepool { autoctl(); autoclick(); autokeys(); mouse_watch(); cursor_track(g_owned); NSEvent *e; NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:0.5] : nil;
     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w) w = g_focus; int fwd = 1;
         if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
             switch (e.type) {
             case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
             case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
-            case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
+            case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide || g_dicap) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
                 { uint32_t vk = km[e.keyCode & 127][0]; if ((vk == 0x5b || vk == 0x5c) && (w->kid || w->menu || w->owner)) { int dn = (e.modifierFlags & NSEventModifierFlagCommand) != 0; g_key[0x11] = g_key[0xa2] = dn ? 0x80 : 0; post(w, dn ? 0x100 : 0x101, 0x11, 1 | 0x1dll << 16 | (dn ? 0 : 3ll << 30)); } else if (vk) keyev(w, e.keyCode, !g_key[vk], 0); break; }
             case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: g_mx = p.x; g_my = H - p.y; { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
             case NSEventTypeLeftMouseDown: if (g_letgo) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
@@ -173,6 +223,12 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
     pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 5 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
     return f ? GCALL(int64_t, f, 3, (uint64_t)(int64_t)code, wp, lp) : 0;
 }
+static void *kbhook_fn(void) {   /* the newest WH_KEYBOARD hook of this thread */
+    uint32_t me = self(); void *f = 0; uint64_t best = 0;
+    pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 2 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
+    return f;
+}
+static int64_t kbhook(uint64_t vk, int64_t lp) { void *f = kbhook_fn(); return f ? GCALL(int64_t, (WINAPI64 int64_t (*)(int, uint64_t, int64_t))f, 3, 0, vk, lp) : 0; }
 #else
 /* 32-bit: the same hook table; the call goes through the glue, which builds the 32-bit CREATESTRUCT */
 static struct { int id; void *f; uint32_t tid; uint64_t seq; } g_hk[64]; static uint64_t g_hkseq; static pthread_mutex_t g_hkm = PTHREAD_MUTEX_INITIALIZER;
@@ -181,6 +237,12 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
     uint32_t me = self(); void *f = 0; uint64_t best = 0;
     pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 5 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
     return f ? w32_cbtcall(f, code, (void *)wp, *(uint64_t **)lp) : 0;
+}
+int64_t w32_hookcall(void *fn, int code, uint64_t wp, int64_t lp);
+static int64_t kbhook(uint64_t vk, int64_t lp) {
+    uint32_t me = self(); void *f = 0; uint64_t best = 0;
+    pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 2 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
+    return f ? w32_hookcall(f, 0, vk, lp) : 0;
 }
 #endif
 #include "win.h"
@@ -287,10 +349,12 @@ U(GetClipCursor, int, int32_t *r) { r[0] = r[1] = 0; r[2] = CX1; r[3] = CY1; ret
 U(PtInRect, int, const int32_t *r, uint64_t p) { int x = (int)p, y = (int)(p >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
 U(IntersectRect, int, int32_t *o, const int32_t *a, const int32_t *b) { o[0] = a[0] > b[0] ? a[0] : b[0]; o[1] = a[1] > b[1] ? a[1] : b[1]; o[2] = a[2] < b[2] ? a[2] : b[2]; o[3] = a[3] < b[3] ? a[3] : b[3]; return o[0] < o[2] && o[1] < o[3]; }
 U(SetWindowsHookExW, void *, int i, void *f, void *m, uint32_t t) {
-    (void)m; if (i != 5 || !f) return (void *)1;   /* only WH_CBT is kept; others are accepted and never called */
+    (void)m; if ((i != 5 && i != 2) || !f) return (void *)1;   /* WH_CBT and WH_KEYBOARD are kept; others are accepted and never called */
     pthread_mutex_lock(&g_hkm); void *h = (void *)1; for (int k = 0; k < 64; k++) if (!g_hk[k].f) { g_hk[k].id = i; g_hk[k].f = f; g_hk[k].tid = t; g_hk[k].seq = ++g_hkseq; h = (void *)(uintptr_t)(0x4b00 + k); break; } pthread_mutex_unlock(&g_hkm);
     return h;
 }
+/* MFC42 (Max Payne) hooks with the A form: the same hooks */
+U(SetWindowsHookExA, void *, int i, void *f, void *m, uint32_t t) { return w_user32_SetWindowsHookExW(i, f, m, t); }
 U(UnhookWindowsHookEx, int, void *h) { uintptr_t k = (uintptr_t)h - 0x4b00; if (k < 64) { pthread_mutex_lock(&g_hkm); g_hk[k].f = 0; pthread_mutex_unlock(&g_hkm); } return 1; }
 U(CallNextHookEx, int64_t, void *h, int c, uint64_t w, int64_t l) { return 0; }
 U(GetRawInputDeviceList, uint32_t, void *l, uint32_t *n, uint32_t s) { *n = 0; return 0; }

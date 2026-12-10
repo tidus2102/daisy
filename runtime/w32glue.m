@@ -482,6 +482,13 @@ int64_t w32_cbtcall(void *fn, int code, void *h, uint64_t *cs) {
     uint32_t a[3] = {(uint32_t)code, (uint32_t)(uintptr_t)h, (uint32_t)(uintptr_t)lc};
     uint64_t r = pe2_callback((uint32_t)W32_G(p), a, 3); cv_end(&s); return (int64_t)(int32_t)r;
 }
+/* a hook given three numbers (WH_KEYBOARD: code, virtual key, key flags; Max Payne's menus read the keys its
+   hook queues) */
+int64_t w32_hookcall(void *fn, int code, uint64_t wp, int64_t lp) {
+    uintptr_t p = (uintptr_t)fn; if (!is_guest(p) || !pe2_teb) return 0;
+    uint32_t a[3] = {(uint32_t)code, (uint32_t)wp, (uint32_t)lp};
+    return (int64_t)(int32_t)pe2_callback((uint32_t)W32_G(p), a, 3);
+}
 /* a copy below 4 GB of a buffer a callback reads (only needed when the buffer is on a stack above it) */
 void *w32_low(const void *p, size_t n) {
 #ifdef __aarch64__
@@ -781,17 +788,20 @@ void pe2_set_mode(uint32_t h, int mw, int mh) { (void)h; (void)mw; (void)mh; }
 void pe2_pump_events(void) {}
 void pe2_autoclick_frame(uint64_t f) { (void)f; }
 int pe2_autoclick_pos(int32_t *x, int32_t *y) { (void)x; (void)y; return 0; }
-void pe2_set_mouse_capture(int on) { (void)on; }
+extern void w64_mouse_capture(int on);
+void pe2_set_mouse_capture(int on) { w64_mouse_capture(on); }   /* w64/user32.m */
 /* DirectInput's keyboard and mouse state (runtime/client_misc.c reads it), fed by the window layer's event pump through
    w64_input_tap (w64/user32.m). It used to stay empty here, so a DirectInput program on this layer read no keys, no
    motion and no clicks (TrackMania's menus) */
 uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8], pe2_mouse_press[8];
+uint32_t pe2_mouse_npress[8];   /* presses so far, per button: each DirectInput read keeps its own count of them */
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
+int32_t pe2_mouse_qx, pe2_mouse_qy;   /* a test click's move (W64_CLICK), handed to the game a pixel per read by runtime/client_misc.c */
 typedef struct { uint8_t scan, down; uint32_t time, seq; } w32kev;
 static w32kev g_w32kb[256]; static uint32_t g_w32kh, g_w32kt, g_w32kseq;
 void pe2_dik_event(uint8_t scan, int down) {
     if ((g_w32kt + 1) % 256 == g_w32kh) g_w32kh = (g_w32kh + 1) % 256;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; clock_gettime(CLOCK_UPTIME_RAW, &ts);   /* GetTickCount's clock */
     g_w32kb[g_w32kt] = (w32kev){scan, (uint8_t)down, (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000), g_w32kseq++}; g_w32kt = (g_w32kt + 1) % 256;
 }
 int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
@@ -804,10 +814,12 @@ static void w32_input_tap(int kind, int a, int b) {
     static int lg = -1; if (lg < 0) lg = getenv("PE2_INPUTLOG") != 0;
     if (lg && kind != 2) fprintf(stderr, "pe2: input %d %d %d\n", kind, a, b);
     if (kind == 0 && a > 0 && a < 256) { pe2_dik[a] = b ? 0x80 : 0; pe2_dik_event((uint8_t)a, b); }
-    else if (kind == 1 && a >= 0 && a < 8) { pe2_mouse_btn[a] = b ? 0x80 : 0; if (b) pe2_mouse_press[a] = 0x80; }
+    else if (kind == 1 && a >= 0 && a < 8) { pe2_mouse_btn[a] = b ? 0x80 : 0; if (b) { pe2_mouse_press[a] = 0x80; pe2_mouse_npress[a]++; } }
     else if (kind == 2) { pe2_mouse_dx += a; pe2_mouse_dy += b; }
     else if (kind == 3) pe2_mouse_dz += a;
+    else if (kind == 4) { pe2_mouse_qx += a; pe2_mouse_qy += b; }
 }
+int pe2_mouse_queued(void) { return pe2_mouse_qx != 0 || pe2_mouse_qy != 0; }
 __attribute__((constructor)) static void w32_input_init(void) { w64_input_tap = w32_input_tap; }
 int pe2_mouse_captured;
 
@@ -823,6 +835,13 @@ NATIVE(user32, LoadKeyboardLayoutW, 2) { return 0x04090409; }
 NATIVE(user32, GetKeyboardLayoutNameW, 1) { u2w("00000409", P(a[0]), 9); return 1; }
 /* the A and Ex forms SDL 1.2 uses for its key table: the layout argument is ignored (there is one) */
 NATIVE(user32, MapVirtualKeyExA, 3) { NFN(WINAPI64 uint32_t (*)(uint32_t, uint32_t), mv, "user32.dll", "MapVirtualKeyW"); return mv(a[0], a[1]); }
+/* a key's name (Max Payne names its controls with it); the buffer is the program's */
+NATIVE(user32, GetKeyNameTextA, 3) {   /* the window layer has the W form only (asking it for the A form gave a null function) */
+    NFN(WINAPI64 int (*)(int32_t, uint16_t *, int), gk, "user32.dll", "GetKeyNameTextW");
+    char *o = a[1] ? P(a[1]) : 0; int n = (int)a[2]; if (!o || n <= 0) return 0;
+    uint16_t w[64]; int k = gk ? gk((int32_t)a[0], w, 64) : 0, i = 0;
+    for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; o[i] = 0; return (uint32_t)i;
+}
 NATIVE(user32, MapVirtualKeyExW, 3) { NFN(WINAPI64 uint32_t (*)(uint32_t, uint32_t), mv, "user32.dll", "MapVirtualKeyW"); return mv(a[0], a[1]); }
 NATIVE(user32, ToAsciiEx, 6) {   /* letters follow shift and caps lock in the key state, digits and space as they are */
     uint32_t vk = a[0]; const uint8_t *ks = a[2] ? P(a[2]) : 0; int up = ks && (((ks[0x10] & 0x80) != 0) ^ (ks[0x14] & 1)); char c = 0;

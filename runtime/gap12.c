@@ -175,6 +175,22 @@ NATIVE(gdi32, SetDeviceGammaRamp, 2) { return 1; }
 
 /* ---- local memory: LocalAlloc's blocks come from the low heap, so resizing is the low heap's (LMEM_ZEROINIT 0x40) */
 NATIVE(kernel32, LocalReAlloc, 3) { void *p = lo_realloc(P(a[0]), a[1] ? a[1] : 1, a[2] & 0x40); if (!p) set_last_error(8); return A32(p); }
+/* Local and global handles are the memory itself (LocalAlloc, GlobalLock): locking hands it back, nothing is moveable */
+NATIVE(kernel32, LocalLock, 1) { return a[0]; }
+NATIVE(kernel32, LocalUnlock, 1) { return 0; }
+NATIVE(kernel32, LocalHandle, 1) { return a[0]; }
+NATIVE(kernel32, LocalFlags, 1) { return 0; }
+NATIVE(kernel32, GlobalFlags, 1) { return 0; }
+NATIVE(kernel32, GlobalReAlloc, 3) {
+    if (a[2] & 0x80) return a[0];   /* GMEM_MODIFY: only the flags change */
+    void *p = lo_realloc(P(a[0]), a[1] ? a[1] : 1, a[2] & 0x40); if (!p) set_last_error(8); return A32(p);
+}
+/* the Windows version the program was built for (its PE header's subsystem version); MFC turns on Windows 4 features from it */
+extern uint32_t pe2_exe_base;
+NATIVE(kernel32, GetProcessVersion, 1) {
+    const uint8_t *b = P(pe2_exe_base); uint32_t pe = *(const uint32_t *)(b + 0x3c);
+    return (uint32_t)*(const uint16_t *)(b + pe + 24 + 48) << 16 | *(const uint16_t *)(b + pe + 24 + 50);
+}
 NATIVE(kernel32, LocalSize, 1) { return a[0] ? lo_size(P(a[0])) : 0; }
 /* one program per process: a range lock has nobody to exclude, as LockFile already answers */
 NATIVE(kernel32, LockFileEx, 6) { return 1; }

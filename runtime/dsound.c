@@ -116,6 +116,14 @@ static void mix(float *out, uint32_t frames) {
             if (passed) pe2_set_event_native(b->notes[k].event);
         }
     }
+    static int dslog = -1; if (dslog < 0) dslog = getenv("PE2_DSLOG") != 0;
+    if (dslog) {   /* PE2_DSLOG: what is heard, every 3 seconds: the loudest sample, and the buffers playing (and their volumes) */
+        static uint32_t done; static float peak; char vols[160] = ""; int np = 0;
+        for (uint32_t i = 0; i < frames * 2; i++) { float v = fabsf(out[i]); if (v > peak) peak = v; }
+        if ((done += frames) >= OUT_RATE * 3) {
+            for (dsbuf *b = g_bufs; b; b = b->next) if (b->playing && !b->primary && np++ < 12) snprintf(vols + strlen(vols), sizeof vols - strlen(vols), " %d", b->volume);
+            fprintf(stderr, "dsound: peak %.3f, %d playing:%s\n", peak, np, vols); done = 0; peak = 0; }
+    }
     pthread_mutex_unlock(&g_mix);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
 }
@@ -154,27 +162,35 @@ static uint32_t ds_create(gp pp) {
     PUTOBJ(pp, d->obj);
     return DS_OK;
 }
+/* CoCreateInstance(CLSID_DirectSound, CLSID_DirectSound8): Initialize, which follows, has nothing to do */
+uint32_t pe2_dsound_object(gp pp) { return ds_create(pp); }
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
 NATIVE_ORD(dsound, DirectSoundCreate8, 11, 3) { return ds_create(a[1]); }
+/* As on Windows: the default output under the NULL GUID ("Primary Sound Driver"), then the device itself under a GUID
+   of its own. Max Payne's sound (sndmfc.dll) tests only the devices with a GUID, and with the NULL one alone it found
+   no device and played nothing. Initialize and CreateSoundBuffer take either. The callback's nonzero is "go on". */
+static const uint8_t g_dev_guid[16] = {0x8b, 0x4f, 0x3e, 0x5a, 0x1c, 0x2d, 0x4e, 0x47, 0x9a, 0x61, 0x44, 0x41, 0x49, 0x53, 0x59, 0x31};
 NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
-    /* one device: the default output (NULL GUID) */
-    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup(""), *desc2 = lo_strdup("Speakers (Core Audio)"), *mod2 = lo_strdup("coreaudio.sys");
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, g_dev_guid, 16);
 #ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(desc), A32(mod), a[1]);
+    d9_callback4(a[0], 0, A32(desc), A32(mod), a[1]); d9_callback4(a[0], A32(g), A32(desc2), A32(mod2), a[1]);
 #else
     uint32_t args[4] = {0, A32(desc), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
+    if ((uint32_t)pe2_callback(a[0], args, 4)) { uint32_t args2[4] = {A32(g), A32(desc2), A32(mod2), a[1]}; pe2_callback(a[0], args2, 4); }
 #endif
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
     static const uint16_t desc[] = {'P','r','i','m','a','r','y',' ','S','o','u','n','d',' ','D','r','i','v','e','r',0};
-    uint16_t *d = lo_alloc(sizeof desc, 1), *mod = lo_alloc(2, 1); memcpy(d, desc, sizeof desc);
+    static const uint16_t desc2[] = {'S','p','e','a','k','e','r','s',' ','(','C','o','r','e',' ','A','u','d','i','o',')',0};
+    uint16_t *d = lo_alloc(sizeof desc, 1), *mod = lo_alloc(2, 1), *d2 = lo_alloc(sizeof desc2, 1); memcpy(d, desc, sizeof desc); memcpy(d2, desc2, sizeof desc2);
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, g_dev_guid, 16);
 #ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(d), A32(mod), a[1]);
+    d9_callback4(a[0], 0, A32(d), A32(mod), a[1]); d9_callback4(a[0], A32(g), A32(d2), A32(mod), a[1]);
 #else
     uint32_t args[4] = {0, A32(d), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
+    if ((uint32_t)pe2_callback(a[0], args, 4)) { uint32_t args2[4] = {A32(g), A32(d2), A32(mod), a[1]}; pe2_callback(a[0], args2, 4); }
 #endif
     return DS_OK;
 }
@@ -193,7 +209,8 @@ COM(IDirectSound8, Initialize, 2) { return DS_OK; }
 COM(IDirectSound8, VerifyCertification, 2) { *(uint32_t *)P(a[1]) = 0; return DS_OK; }
 COM(IDirectSound8, GetCaps, 2) {
     uint32_t *c = P(a[1]); uint32_t sz = c[0]; memset(c + 1, 0, sz - 4);
-    c[1] = 0x00000f5f; c[2] = 100; c[3] = 200000;            /* flags: primary/secondary mono/stereo/8/16, continuous rate */
+    c[1] = 0x00000f5f; c[2] = 100; c[3] = 200000; c[4] = 1;   /* one primary buffer */
+               /* flags: primary/secondary mono/stereo/8/16, continuous rate */
     c[5] = 64; c[6] = 64; c[7] = 64; c[8] = 64; c[9] = 64; c[10] = 64;   /* max hw mixing / 3D buffers (all "free") */
     return DS_OK;
 }
@@ -214,6 +231,7 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
     if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
+    if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: buffer %u bytes, %u ch %u bit %u Hz, flags %#x%s\n", size, b->channels, b->bits, b->freq, flags, primary ? " (primary)" : "");
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
@@ -295,10 +313,11 @@ COM(IDirectSoundBuffer8, Lock, 8) {
 COM(IDirectSoundBuffer8, Unlock, 5) { return DS_OK; }
 COM(IDirectSoundBuffer8, Play, 4) {
     dsbuf *b = B(a[0]);
+    if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: play %u bytes%s vol %d\n", b->size, a[3] & 1 ? " looping" : "", b->volume);
     pthread_mutex_lock(&g_mix); b->playing = 1; b->looping = a[3] & 1; if (b->pos >= b->size) b->pos = 0; pthread_mutex_unlock(&g_mix);
     return DS_OK;
 }
-COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
+COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); if (getenv("PE2_DSLOG")) fprintf(stderr, "dsound: stop %u bytes at %.0f%s\n", b->size, (double)b->pos, b->playing ? "" : " (not playing)"); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetCurrentPosition, 2) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->pos = b->size ? a[1] % b->size : 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetFormat, 2) { return DS_OK; }
 COM(IDirectSoundBuffer8, SetVolume, 2) { B(a[0])->volume = (int32_t)a[1]; return DS_OK; }

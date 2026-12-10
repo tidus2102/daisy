@@ -224,7 +224,32 @@ W64(comctl32, PropertySheetW, int64_t, void *p) { fprintf(stderr, "w64: property
 /* ---- the rest of a desktop program's needs */
 U(SendInput, uint32_t, uint32_t n, void *p, int s) { return n; } U(mouse_event, void, uint32_t f, uint32_t x, uint32_t y, uint32_t d, uint64_t e) {} U(keybd_event, void, uint8_t k, uint8_t s, uint32_t f, uint64_t e) {}
 U(GetMessagePos, uint32_t, void) { NSPoint m = [NSEvent mouseLocation]; return ((uint32_t)(uint16_t)(w64_screen().height - m.y)) << 16 | (uint16_t)m.x; }
-U(CloseWindow, int, void *h) { return w_user32_ShowWindow(h, 6); } U(OpenIcon, int, void *h) { return w_user32_ShowWindow(h, 9); } U(GetShellWindow, void *, void) { return 0; } U(IsMenuChar, int, void) { return 0; } U(DragDetect, int, void *w, uint64_t p) { return 0; } U(GetKeyNameTextW, int, int l, uint16_t *o, int n) { uint32_t sc = l >> 16 & 255; int v = 0; for (int i = 0; i < 128; i++) if ((km[i][1] & 0xff) == sc) v = km[i][0]; if (n > 1 && v > 32 && v < 127) { o[0] = v; o[1] = 0; return 1; } if (n) o[0] = 0; return 0; }
+U(CloseWindow, int, void *h) { return w_user32_ShowWindow(h, 6); } U(OpenIcon, int, void *h) { return w_user32_ShowWindow(h, 9); } U(GetShellWindow, void *, void) { return 0; } U(IsMenuChar, int, void) { return 0; } U(DragDetect, int, void *w, uint64_t p) { return 0; }
+/* A key's name as Windows (US English) gives it, from the scan code in bits 16-23 and the extended-key flag in bit 24:
+   only the printable keys had one, and Max Payne, which names its keys with it, could use no Esc, Enter or arrow
+   key in its menus. */
+U(GetKeyNameTextW, int, int l, uint16_t *o, int n) {
+    uint32_t sc = l >> 16 & 255, ext = l >> 24 & 1; const char *t = 0; char one[2] = {0, 0};
+    static const struct { uint8_t sc, ext; const char *n; } names[] = {
+        {0x01, 0, "Esc"}, {0x0e, 0, "Backspace"}, {0x0f, 0, "Tab"}, {0x1c, 0, "Enter"}, {0x1c, 1, "Num Enter"}, {0x1d, 0, "Ctrl"},
+        {0x1d, 1, "Right Ctrl"}, {0x2a, 0, "Shift"}, {0x36, 0, "Right Shift"}, {0x37, 0, "Num *"}, {0x37, 1, "Prnt Scrn"},
+        {0x38, 0, "Alt"}, {0x38, 1, "Right Alt"}, {0x39, 0, "Space"}, {0x3a, 0, "Caps Lock"}, {0x3b, 0, "F1"}, {0x3c, 0, "F2"},
+        {0x3d, 0, "F3"}, {0x3e, 0, "F4"}, {0x3f, 0, "F5"}, {0x40, 0, "F6"}, {0x41, 0, "F7"}, {0x42, 0, "F8"}, {0x43, 0, "F9"},
+        {0x44, 0, "F10"}, {0x45, 0, "Pause"}, {0x45, 1, "Num Lock"}, {0x46, 0, "Scroll Lock"}, {0x47, 0, "Num 7"}, {0x47, 1, "Home"},
+        {0x48, 0, "Num 8"}, {0x48, 1, "Up"}, {0x49, 0, "Num 9"}, {0x49, 1, "Page Up"}, {0x4a, 0, "Num -"}, {0x4b, 0, "Num 4"},
+        {0x4b, 1, "Left"}, {0x4c, 0, "Num 5"}, {0x4d, 0, "Num 6"}, {0x4d, 1, "Right"}, {0x4e, 0, "Num +"}, {0x4f, 0, "Num 1"},
+        {0x4f, 1, "End"}, {0x50, 0, "Num 2"}, {0x50, 1, "Down"}, {0x51, 0, "Num 3"}, {0x51, 1, "Page Down"}, {0x52, 0, "Num 0"},
+        {0x52, 1, "Insert"}, {0x53, 0, "Num Del"}, {0x53, 1, "Delete"}, {0x35, 1, "Num /"}, {0x57, 0, "F11"}, {0x58, 0, "F12"},
+        {0x5b, 1, "Left Windows"}, {0x5c, 1, "Right Windows"}, {0x5d, 1, "Application"}};
+    for (size_t i = 0; !t && i < sizeof names / sizeof *names; i++) if (names[i].sc == sc && names[i].ext == ext) t = names[i].n;
+    if (!t) {   /* a character key: its character, capital */
+        int v = 0; for (int i = 0; i < 128; i++) if ((km[i][1] & 0xff) == sc && !(km[i][1] >> 8)) { v = km[i][0]; break; }
+        static const char *pun = "\xba;\xbb=\xbc,\xbd-\xbe.\xbf/\xc0`\xdb[\xdc\\\xdd]\xde'";
+        if ((v >= 'A' && v <= 'Z') || (v >= '0' && v <= '9')) one[0] = (char)v; else for (int i = 0; pun[i]; i += 2) if ((uint8_t)pun[i] == v) one[0] = pun[i + 1];
+        if (one[0]) t = one;
+    }
+    int k = 0; if (n > 0) { if (t) for (; t[k] && k + 1 < n; k++) o[k] = (uint8_t)t[k]; o[k] = 0; } return k;
+}
 W64(comdlg32, ChooseColorW, int, uint8_t *p) { __block int ok = 0; __block uint32_t c = I32(p, 24); on_main(^{ NSColorPanel *cp = [NSColorPanel sharedColorPanel]; cp.color = [NSColor colorWithDeviceRed:(c & 255) / 255. green:(c >> 8 & 255) / 255. blue:(c >> 16 & 255) / 255. alpha:1]; NSAlert *al = [NSAlert new]; al.messageText = @"Pick a color"; [al addButtonWithTitle:@"OK"]; [al addButtonWithTitle:@"Cancel"]; NSColorWell *cw = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 120, 32)]; cw.color = cp.color; al.accessoryView = cw; if ([al runModal] == NSAlertFirstButtonReturn) { NSColor *q = [cw.color colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]]; c = (uint32_t)lround(q.redComponent * 255) | (uint32_t)lround(q.greenComponent * 255) << 8 | (uint32_t)lround(q.blueComponent * 255) << 16; ok = 1; } [cp orderOut:nil]; }); if (ok) I32(p, 24) = c; return ok; }
 W64(comdlg32, PrintDlgW, int, void *p) { return 0; } W64(comdlg32, PrintDlgExW, uint32_t, void *p) { return 0x80004001u; } W64(comdlg32, PageSetupDlgW, int, void *p) { return 0; } W64(comdlg32, CommDlgExtendedError, uint32_t, void) { return 0; } W64(comdlg32, ChooseFontW, int, void *p) { return 0; }
 /* a Mac path is the same path on C: */

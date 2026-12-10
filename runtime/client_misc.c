@@ -69,7 +69,11 @@ static const char *DID_M[] = {"QueryInterface", "AddRef", "Release", "GetCapabil
     "GetObjectInfo", "GetDeviceInfo", "RunControlPanel", "Initialize", "CreateEffect", "EnumEffects", "GetEffectInfo",
     "GetForceFeedbackState", "SendForceFeedbackCommand", "EnumCreatedEffectObjects", "Escape", "Poll", "SendDeviceData",
     "EnumEffectsInFile", "WriteEffectToFile", "BuildActionMap", "SetActionMap", "GetImageInfo"};
-typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq; } didev;
+/* seen_st / seen_dt: the presses (pe2_mouse_npress) each way of reading has reported. One latch for both made the
+   state read, which Max Payne makes first each frame, take a click shorter than a frame from the event read its
+   gun fires from: a quick left click never fired. */
+typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq; uint32_t seen_st[8], seen_dt[8]; } didev;
+extern uint32_t pe2_mouse_npress[8];
 static uint32_t g_di_vt, g_did_vt;
 NATIVE(dinput8, DirectInput8Create, 5) {
     if (!g_di_vt) g_di_vt = com_vtable("IDirectInput8A", DI_M, 11);
@@ -122,13 +126,26 @@ COM(IDirectInputDevice8A, GetCapabilities, 2) {
     c[1] = 5; c[2] = d->kind == 1 ? 0x13 : 0x12; c[3] = d->kind == 2 ? 3 : 0; c[4] = d->kind == 1 ? 128 : 8; return 0;
 }
 COM(IDirectInputDevice8A, EnumObjects, 4) { return 0; }
-COM(IDirectInputDevice8A, GetProperty, 3) { return 0; }
+/* a = {this, property, DIPROPHEADER *}. DIPROP_GRANULARITY (3) is 120 for the wheel (WHEEL_DELTA), 1 for anything
+   else: Max Payne divides the wheel's movement by it, and 0 made a NaN that held "previous weapon" down for good (its
+   weapon bar always open, Esc taken to close it, never reaching the menu). DIPROP_BUFFERSIZE (1) is the queue's room. */
+COM(IDirectInputDevice8A, GetProperty, 3) {
+    didev *d = P(a[0]); uint32_t *h = a[2] ? P(a[2]) : 0;   /* dwSize, dwHeaderSize, dwObj, dwHow, then the data */
+    if (!h || h[0] < 20) return 0;
+    switch (a[1]) {
+    case 3: h[4] = d->kind == 2 && h[3] == 1 && h[2] == 8 ? 120 : 1; return 0;
+    case 1: h[4] = 256; return 0;
+    case 4: if (h[0] >= 24) { h[4] = 0x80000000u; h[5] = 0x7fffffff; } return 0;   /* DIPROP_RANGE: a mouse axis is unbounded */
+    case 2: h[4] = 0; return 0;                             /* DIPROP_AXISMODE: relative */
+    default: return 0;                                      /* as before: other properties are left as the caller set them */
+    }
+}
 COM(IDirectInputDevice8A, SetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, Acquire, 1) {
     didev *d = P(a[0]); if (d->acquired) return 1;   /* S_FALSE, no effect: pending motion must survive */
     d->acquired = 1;
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput acquire kind %u exclusive %u\n", d->kind, d->exclusive);
-    if (d->kind == 2) { if (d->exclusive && !getenv("PE2_NO_MOUSE_CAPTURE")) pe2_set_mouse_capture(1); pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0; }
+    if (d->kind == 2) { if (d->exclusive && !getenv("PE2_NO_MOUSE_CAPTURE")) pe2_set_mouse_capture(1); pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0; memcpy(d->seen_st, pe2_mouse_npress, 32); memcpy(d->seen_dt, pe2_mouse_npress, 32); }
     return 0;
 }
 COM(IDirectInputDevice8A, Unacquire, 1) { didev *d = P(a[0]); d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0); return 0; }
@@ -138,8 +155,11 @@ COM(IDirectInputDevice8A, GetDeviceState, 3) {
     if (!d->acquired) return 0x8007000C;           /* DIERR_NOTACQUIRED */
     if (d->kind == 1) { memcpy(P(a[2]), pe2_dik, a[1] < 256 ? a[1] : 256); return 0; }
     int32_t *m = P(a[2]); memset(m, 0, a[1]);
+    { extern int32_t pe2_mouse_qx, pe2_mouse_qy;   /* a test click's move, one pixel a read (runtime/w32glue.m) */
+      int qx = pe2_mouse_qx > 0 ? 1 : pe2_mouse_qx < 0 ? -1 : 0, qy = pe2_mouse_qy > 0 ? 1 : pe2_mouse_qy < 0 ? -1 : 0;
+      pe2_mouse_qx -= qx; pe2_mouse_qy -= qy; pe2_mouse_dx += qx; pe2_mouse_dy += qy; }
     m[0] = pe2_mouse_dx; m[1] = pe2_mouse_dy; m[2] = pe2_mouse_dz; pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0;
-    for (int b = 0; b < (a[1] >= 20 ? 8 : 4); b++) { ((uint8_t *)P(a[2]))[12 + b] = pe2_mouse_btn[b] | pe2_mouse_press[b]; pe2_mouse_press[b] = 0; }
+    for (int b = 0; b < (a[1] >= 20 ? 8 : 4); b++) { ((uint8_t *)P(a[2]))[12 + b] = pe2_mouse_btn[b] | (d->seen_st[b] != pe2_mouse_npress[b] ? 0x80 : 0); d->seen_st[b] = pe2_mouse_npress[b]; }
     return 0;
 }
 COM(IDirectInputDevice8A, GetDeviceData, 5) {
@@ -147,19 +167,23 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
     uint32_t cap = *(uint32_t *)P(a[3]), n = 0, osz = a[1] ? a[1] : 20;
     uint8_t *out = a[2] ? P(a[2]) : 0;
     if (!d->acquired) { *(uint32_t *)P(a[3]) = 0; return 0x8007000C; }
-    #define EMIT(ofs, data) do { if (out && n < cap) { uint32_t *e = (uint32_t *)(out + n * osz); memset(e, 0, osz); e[0] = (ofs); e[1] = (data); e[2] = (uint32_t)(clock() / 1000); e[3] = d->seq++; } n++; } while (0)
+    /* an event's time is on GetTickCount's and timeGetTime's clock, as on Windows: it was the process's CPU time, and
+       Max Payne's menus, which compare it with the time now, took every key as long stale (Esc left no screen) */
+    uint32_t ts; { struct timespec tv; clock_gettime(CLOCK_UPTIME_RAW, &tv); ts = (uint32_t)(tv.tv_sec * 1000 + tv.tv_nsec / 1000000); }
+    #define EMIT(ofs, data) do { if (out && n < cap) { uint32_t *e = (uint32_t *)(out + n * osz); memset(e, 0, osz); e[0] = (ofs); e[1] = (data); e[2] = ts; e[3] = d->seq++; } n++; } while (0)
     if (d->kind == 1) {
         uint8_t sc; int dn; uint32_t t, s;
-        while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { if (out) EMIT(sc, dn ? 0x80 : 0); else n++; }
+        while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { ts = t; if (out) EMIT(sc, dn ? 0x80 : 0); else n++;
+            if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput key %u %s -> %s (size %u, room %u, flags %#x)\n", sc, dn ? "down" : "up", out ? "read" : "dropped", osz, cap, a[4]); }
     } else {
         if (pe2_mouse_dx) { EMIT(0, (uint32_t)pe2_mouse_dx); pe2_mouse_dx = 0; }
         if (pe2_mouse_dy) { EMIT(4, (uint32_t)pe2_mouse_dy); pe2_mouse_dy = 0; }
         if (pe2_mouse_dz) { EMIT(8, (uint32_t)pe2_mouse_dz); pe2_mouse_dz = 0; }
-        for (int b = 0; b < 8 && out && n < cap; b++) if (pe2_mouse_press[b] && !pe2_mouse_btn[b] && !d->lastbtn[b]) {
+        for (int b = 0; b < 8 && out && n < cap; b++) if (d->seen_dt[b] != pe2_mouse_npress[b] && !pe2_mouse_btn[b] && !d->lastbtn[b]) {
             /* pressed and released since the last read: report the press now, the release on the next read */
-            EMIT(12 + b, 0x80); d->lastbtn[b] = 0x80; pe2_mouse_press[b] = 0;
+            EMIT(12 + b, 0x80); d->lastbtn[b] = 0x80; d->seen_dt[b] = pe2_mouse_npress[b];
         } else if (pe2_mouse_btn[b] != d->lastbtn[b]) {
-            pe2_mouse_press[b] = 0; EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
+            d->seen_dt[b] = pe2_mouse_npress[b]; EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
     }
     *(uint32_t *)P(a[3]) = n < cap ? n : cap;
     return 0;
@@ -227,6 +251,7 @@ NATIVE(ole32, CoCreateInstance, 5) {
     extern uint32_t pe2_wic_create(void);   /* runtime/wic.m: the imaging factory (CLSID_WICImagingFactory, ...Factory2) */
     extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */
     { uint32_t x = pe2_xaudio2_object(g); if (x) { *(uint32_t *)P(a[4]) = x; return 0; } }
+    if (g[0] == 0x47d4d946u || g[0] == 0x3901cc3fu) { extern uint32_t pe2_dsound_object(uint32_t pp); return pe2_dsound_object(a[4]); }   /* CLSID_DirectSound, CLSID_DirectSound8 */
     if (g[0] == 0xcacaf262u || g[0] == 0x317d06e8u) { *(uint32_t *)P(a[4]) = pe2_wic_create(); return 0; } fprintf(stderr, "pe2: CoCreateInstance %08x not available\n", g[0]); *(uint32_t *)P(a[4]) = 0; return 0x80040154; }
 NATIVE(ole32, StringFromGUID2, 3) {
     /* a null GUID reads as GUID_NULL: VLC formats one on its way out when the WASAPI device list is not there */

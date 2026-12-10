@@ -411,9 +411,12 @@ uint32_t pe2_get_proc(uint32_t h, const char *name, uint32_t ordinal) {
 }
 
 static const pe2_modreg *find_reg(const char *name) {
-    /* the system msvcrt.dll is served by the game's own (rewritten) msvcr71.dll, which exports the same names */
-    if (!strcasecmp(name, "msvcrt.dll")) name = "msvcr71.dll";
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name)) return r;
+    /* a game that ships no msvcrt.dll of its own has the system one served by its (rewritten) msvcr71.dll, which
+       exports the same names. One that ships it (Max Payne) gets that one: its C++ half is what the program was built
+       against, and vcruntime140's __RTDynamicCast finds no base when source and target are the same class in 1999
+       RTTI, so every level-database cast failed */
+    if (!strcasecmp(name, "msvcrt.dll")) return find_reg("msvcr71.dll");
     return 0;
 }
 
@@ -501,7 +504,8 @@ static uint32_t load_module(const char *name) {
     uint16_t nsec = rd16(b + pe + 6), optsz = rd16(b + pe + 20), chars = rd16(b + pe + 22);
     uint32_t hbase = rd32(b + opt + 28), size = (rd32(b + opt + 56) + 0xfff) & ~0xfffu, base = r->desc->base;
     /* the range was reserved at startup (pe2_init), before Metal and the GPU driver could map anything there */
-    if (r->size < size) fatal("module %s is larger than its reservation", name);
+    /* SizeOfImage need not be a whole page (Max Payne: 0x4ca56e); the reservation was rounded up the same way */
+    if (((r->size + 0xfff) & ~0xfffu) < size) fatal("module %s is larger than its reservation", name);
     uint8_t *img = P(base);
     memcpy(img, b, rd32(b + opt + 60));
     for (int i = 0; i < nsec; i++) {
@@ -728,6 +732,9 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     return (fixres){neu, 0};
 }
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
+    /* one of DAISY's own functions, given to the program and handed back (MFC keeps DefWindowProcA as a window's old
+       procedure and calls it through CallWindowProc): call it here, it is not program code */
+    if (orig >= PE2_STUBS && orig < PE2_STUBS + PE2_STUBS_SZ) { pe2_fn f = pe2_native_at(orig); if (f) return f((uint32_t *)args); }
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }

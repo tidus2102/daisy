@@ -56,7 +56,7 @@ JCC = {'je', 'jne', 'ja', 'jae', 'jb', 'jbe', 'jg', 'jge', 'jl', 'jle', 'jo', 'j
 # Instructions that do not exist in 64-bit mode or change the meaning of rcx/rsp upper halves. Reaching one is an
 # error the rewriter reports by name instead of emitting something subtly wrong.
 UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds', 'les', 'arpl', 'salc',
-               'jcxz', 'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
+               'jcxz', 'in', 'out', 'insb', 'insd',
                'outsb', 'outsd', 'sysenter', 'retf', 'iretd', 'lcall', 'ljmp'}
 LOOPS = {'loop', 'loope', 'loopne'}
 
@@ -252,6 +252,10 @@ class PE:
             name = self.b[self.off(self.u32(an + 4 * i)):].split(b'\0')[0].decode()
             ordinal = struct.unpack_from('<H', self.b, self.off(ao + 2 * i))[0]
             out[name] = self.u32(af + 4 * ordinal)
+        # functions exported by ordinal only (MFC42.DLL exports almost all of its 6,000 this way): entries too, when
+        # they lie in code (an address inside the export directory is a forwarder, elsewhere it may be data)
+        self.ordinal_exports = [a for a in (self.u32(af + 4 * k) for k in range(nfun))
+                                if a and not rva <= a < rva + self.dirs[0][1] and self.is_exec(a)]
         return out
 
 
@@ -465,7 +469,7 @@ class Rewriter:
 
     def discover(self):
         pe = self.pe
-        seeds = [pe.entry_rva] + list(pe.exports.values())
+        seeds = [pe.entry_rva] + list(pe.exports.values()) + [a for a in getattr(pe, 'ordinal_exports', ()) if a not in pe.exports.values()]
         self.entries.update(seeds)
         for s in seeds:
             self.commit(self.decode_from(s))
@@ -903,6 +907,16 @@ class Rewriter:
             return ['mov edi, dword ptr [esp]', 'mov esi, dword ptr [esp + 4]', 'mov ebp, dword ptr [esp + 8]',
                     'mov ebx, dword ptr [esp + 16]', 'mov edx, dword ptr [esp + 20]', 'mov ecx, dword ptr [esp + 24]',
                     'mov eax, dword ptr [esp + 28]', 'lea esp, [esp + 32]']
+        # MSVC inline assembly assembles pusha/popa as these 16-bit forms (66 60 / 66 61): eight 2-byte slots, and popaw
+        # writes only the low halves (Max Payne's rlmfc.dll wraps its CPUID check in them)
+        if m == 'pushaw':
+            return ['mov r11d, esp', 'lea esp, [esp - 16]', 'mov word ptr [esp + 14], ax', 'mov word ptr [esp + 12], cx',
+                    'mov word ptr [esp + 10], dx', 'mov word ptr [esp + 8], bx', 'mov word ptr [esp + 6], r11w',
+                    'mov word ptr [esp + 4], bp', 'mov word ptr [esp + 2], si', 'mov word ptr [esp], di']
+        if m == 'popaw':
+            return ['mov di, word ptr [esp]', 'mov si, word ptr [esp + 2]', 'mov bp, word ptr [esp + 4]',
+                    'mov bx, word ptr [esp + 8]', 'mov dx, word ptr [esp + 10]', 'mov cx, word ptr [esp + 12]',
+                    'mov ax, word ptr [esp + 14]', 'lea esp, [esp + 16]']
         if m == 'enter':
             if ops[1].imm != 0:
                 raise ValueError('enter with nesting level')

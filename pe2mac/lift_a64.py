@@ -97,6 +97,9 @@ class MemPart:
         self.size, self.mem = size, _Disp(op.mem, off)
 
 
+# DAISY_A64_TRACE=0x5d9ea7,0x780184c8: the lifted code reports the registers at those instructions (a debugging build)
+TRACEPTS = {int(x, 16) for x in os.environ.get('DAISY_A64_TRACE', '').split(',') if x.strip()}
+
 class Lifter:
     def __init__(self, rw, bits=32):
         self.rw, self.pe, self.bits = rw, rw.pe, bits
@@ -106,6 +109,7 @@ class Lifter:
         self.top = None                  # the start of the block being written, when it loops to itself
         self.xloc = ()                   # the SSE registers the block being written keeps in locals
         self.nolock = False              # writing the plain version of a locked instruction (see insn)
+        self.mmx = False                 # the instruction being written uses MMX registers (see insn)
         self.W = bits // 8                               # stack slot and pointer size
         self.T = 'uint32_t' if bits == 32 else 'uint64_t'   # a register value
         self.A = self.T                                  # an address
@@ -299,6 +303,7 @@ class Lifter:
     def xr(self, op):
         if isinstance(op, XV): return op.c
         n = self.rname(op)
+        if n.startswith('mm') and len(n) == 3: return f'c->mm[{n[2]}]'   # MMX: the low 8 bytes count
         if not n.startswith('xmm'): raise Unlifted(f'register {n}')
         # an SSE register the block keeps in a local (see block); the rest stay in cpu_t
         return f'a64x{n[3:]}' if n in self.xloc else f'c->x[{n[3:]}]'
@@ -313,8 +318,11 @@ class Lifter:
     def goto(self, rva):
         if rva == self.top:
             # a branch back to the start of this block (a loop that is one block): the registers and flags stay in
-            # locals; going round through cpu_t stored and reloaded all of them on every iteration
-            return ['goto a64top;']
+            # locals; going round through cpu_t stored and reloaded all of them on every iteration. The program's
+            # memory is read again on each pass, as x86 does: a loop with no call or store in it (Max Payne's sndmfc
+            # spins on "cmp [flag], 1; jne" until its sound thread finishes) was otherwise compiled to one read and
+            # a spin that never ends
+            return ['__asm__ volatile("" ::: "memory"); goto a64top;']
         if rva in self.blocks:
             return [self.SYNC, f'MUSTTAIL return {self.B(rva)}(c);']
         return [f'c->eip = {self.gaddr(rva)};', self.SYNC, 'MUSTTAIL return a64_go(c);']
@@ -385,6 +393,9 @@ class Lifter:
         h = getattr(self, 'i_' + m.replace(' ', '_'), None)
         if h is None:
             raise Unlifted(m)
+        # an MMX instruction: the SSE handlers run on its 64-bit registers (low half of an xmm_t, see xr), with
+        # 8-byte memory operands and the half-crossing ones (unpack high, pack, pmovmskb) narrowed
+        self.mmx = any(op.type == X.X86_OP_REG and self.rname(op).startswith('mm') for op in ops)
         out = h(i, ops)
         if out is None:
             raise Unlifted(m)
@@ -767,6 +778,15 @@ class Lifter:
         return ['edi = LD32(M, esp); esi = LD32(M, esp + 4); ebp = LD32(M, esp + 8); ebx = LD32(M, esp + 16);',
                 'edx = LD32(M, esp + 20); ecx = LD32(M, esp + 24); eax = LD32(M, esp + 28); esp += 32;']
 
+    # the 16-bit forms MSVC inline assembly makes of pusha/popa: 2-byte slots, popaw writes only the low halves
+    def i_pushaw(self, i, o):
+        return ['{ uint32_t s0 = esp; esp -= 16; ST16(M, esp + 14, (uint16_t)eax); ST16(M, esp + 12, (uint16_t)ecx); ST16(M, esp + 10, (uint16_t)edx);',
+                'ST16(M, esp + 8, (uint16_t)ebx); ST16(M, esp + 6, (uint16_t)s0); ST16(M, esp + 4, (uint16_t)ebp); ST16(M, esp + 2, (uint16_t)esi); ST16(M, esp, (uint16_t)edi); }']
+
+    def i_popaw(self, i, o):
+        lo = lambda r, k: f'{r} = ({r} & 0xffff0000u) | LD16(M, esp + {k});'
+        return [' '.join([lo('edi', 0), lo('esi', 2), lo('ebp', 4), lo('ebx', 8), lo('edx', 10), lo('ecx', 12), lo('eax', 14)]) + ' esp += 16;']
+
     def i_pushfd(self, i, o): return self.push(f'({EFL}) | 0x202u | (c->df << 10) | c->idf')
     i_pushfq = i_pushfd
     def i_popfd(self, i, o):
@@ -1014,6 +1034,7 @@ class Lifter:
         if op.type == X.X86_OP_REG:
             return [], self.xr(op)
         a = self.ea(op)
+        if getattr(self, 'mmx', False): size = min(size, 8)   # an MMX memory operand is 8 bytes
         if size == 16:
             return [f'xmm_t s_; LDX(M, {a}, &s_);'], 's_'
         return [f'xmm_t s_ = {{0}}; memcpy(&s_, MEM({a}), {size});'], 's_'
@@ -1061,13 +1082,15 @@ class Lifter:
             return [self.wr(o[0], f'{self.xr(o[1])}.q[0]')]
         if o[0].type == X.X86_OP_REG and self.rname(o[0]).startswith('xmm'):
             return [f'{{ xmm_t v = {{0}}; v.d[0] = {self.rd(o[1])}; {self.xr(o[0])} = v; }}']
-        if o[0].type == X.X86_OP_REG and self.rname(o[0]).startswith('mm') or o[1].type == X.X86_OP_REG and self.rname(o[1]).startswith('mm'):
-            return None
+        if self.mmx and o[0].type == X.X86_OP_REG and self.rname(o[0]).startswith('mm'):   # movd mm, r/m32: zero-extended
+            return [f'{{ xmm_t v = {{0}}; v.d[0] = {self.rd(o[1])}; {self.xr(o[0])} = v; }}']
         return [self.wr(o[0], f'{self.xr(o[1])}.d[0]')]
 
     def i_movq(self, i, o):
-        if any(op.type == X.X86_OP_REG and self.rname(op).startswith('mm') for op in o):
-            return None
+        if self.mmx:                           # movq mm, mm/m64 and movq m64, mm
+            if o[0].type == X.X86_OP_MEM: return [f'ST64(M, {self.ea(o[0])}, {self.xr(o[1])}.q[0]);']
+            pre, s = self.xsrc(o[1], 8)
+            return ['{'] + pre + [f'xmm_t v = {{0}}; v.q[0] = {s}.q[0]; {self.xr(o[0])} = v; }}']
         if self.isgpr(o[0]) or self.isgpr(o[1]):
             return self.i_movd(i, o)           # movq between a 64-bit register and an xmm register
         if o[0].type == X.X86_OP_MEM:
@@ -1100,7 +1123,7 @@ class Lifter:
 
     def i_pmovmskb(self, i, o):
         x = self.xr(o[1])
-        return [f'{{ uint32_t r = 0; for (int k = 0; k < 16; k++) r |= (uint32_t)({x}.b[k] >> 7) << k;', self.wr(o[0], 'r'), '}']
+        return [f'{{ uint32_t r = 0; for (int k = 0; k < {8 if self.mmx else 16}; k++) r |= (uint32_t)({x}.b[k] >> 7) << k;', self.wr(o[0], 'r'), '}']
 
     def i_sqrtss(self, i, o): return self.xscalar(o, 'f', 'sse_sqrtf({s})', 4)
     def i_sqrtsd(self, i, o): return self.xscalar(o, 'g', 'sse_sqrt({s})', 8)
@@ -1195,6 +1218,7 @@ class Lifter:
         return ['{'] + pre + [f'xmm_t d_ = {s}; ' + ' '.join(f'd_.w[{4 + j}] = {s}.w[{4 + ((k >> (2 * j)) & 3)}];' for j in range(4)) + f' {d} = d_; }}']
 
     def unpck(self, o, fld, n, hi):
+        if self.mmx: n //= 2                  # MMX: the halves of 8 bytes
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); h = n if hi else 0
         return ['{'] + pre + [f'xmm_t d_; for (int k = 0; k < {n}; k++) {{ d_.{fld}[2 * k] = {d}.{fld}[{h} + k]; d_.{fld}[2 * k + 1] = {s}.{fld}[{h} + k]; }} {d} = d_; }}']
     def i_unpcklps(self, i, o): return self.unpck(o, 'd', 2, False)
@@ -1210,6 +1234,7 @@ class Lifter:
     i_punpcklqdq, i_punpckhqdq = i_unpcklpd, i_unpckhpd
 
     def pack(self, o, sfld, n, dfld, sat):
+        if self.mmx: n //= 2
         pre, s = self.xsrc(o[1]); d = self.xr(o[0])
         return ['{'] + pre + [f'xmm_t d_; for (int k = 0; k < {n}; k++) {{ d_.{dfld}[k] = {sat}({d}.{sfld}[k]); d_.{dfld}[{n} + k] = {sat}({s}.{sfld}[k]); }} {d} = d_; }}']
     def i_packuswb(self, i, o): return self.pack(o, 'sw', 8, 'b', 'sat_u8')
@@ -1263,9 +1288,17 @@ class Lifter:
     def i_movnti(self, i, o): return [self.wr(o[0], self.rd(o[1]))]
 
     def i_pinsrw(self, i, o):
-        return [f'{self.xr(o[0])}.w[{o[2].imm & 7}] = (uint16_t){self.rd(o[1], 2)};']
+        k = o[2].imm & (3 if self.mmx else 7)
+        return [f'{self.xr(o[0])}.w[{k}] = (uint16_t){self.rd(o[1], 2)};']
     def i_pextrw(self, i, o):
-        return [self.wr(o[0], f'{self.xr(o[1])}.w[{o[2].imm & 7}]')]
+        return [self.wr(o[0], f'{self.xr(o[1])}.w[{o[2].imm & (3 if self.mmx else 7)}]')]
+    # MMX alone: pshufw, emms (the x87 registers it shares become empty), and its moves (movd/movq below)
+    def i_pshufw(self, i, o):
+        pre, s = self.xsrc(o[1], 8); d = self.xr(o[0]); k = o[2].imm
+        return ['{'] + pre + [f'xmm_t d_ = {{0}}; ' + ' '.join(f'd_.w[{j}] = {s}.w[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
+    def i_emms(self, i, o): return ['memset(c->ftag, 1, 8);']
+    i_femms = i_emms
+    def i_movntq(self, i, o): return [f'ST64(M, {self.ea(o[0])}, {self.xr(o[1])}.q[0]);']
 
     # ---------- SSE3, SSSE3, SSE4.1 (and crc32/pcmpgtq of SSE4.2): the x86-64-v2 baseline Rosetta offers. Programs built
     # for it use these without asking cpuid (Chocolate Doom stopped at movddup), so a64_cpuid advertises what is here.
@@ -1549,6 +1582,8 @@ class Lifter:
         while True:
             i = ins[rva]
             out.append(f'    /* {i.address:08x} {i.mnemonic} {i.op_str} */')
+            if i.address in TRACEPTS and self.bits == 32:
+                out.append('    a64_tracept(' + hx64(i.address) + ', ' + ', '.join(self.gpr[:8]) + ');')
             if self.precise:
                 if self.faults(i):
                     out.append('    ' + self.sync_dirty(dirty, i.address)); dirty = set()
