@@ -387,6 +387,11 @@ cd "$D" || exit 1
 # plain http:// is allowed, as it is on Windows and on the Macs these old apps came from (App Transport Security
 # refused TrackMania's master server, http://nations.trackmaniaforever.com, so the game said it was not online)
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+# a 32-bit program's start-up arguments (a 64-bit one has them built in): the app's environment carries them
+[ "$bits" = 32 ] && [ -n "$known" ] && /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:W64_ARGS string $known" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+# a 32-bit program's arguments for when Option is held as it opens (tools/known.json "<exe>#option"), as W64_OPTION_ARGS
+opt=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower() + "#option", ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)
+[ "$bits" = 32 ] && [ -n "$opt" ] && /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:W64_OPTION_ARGS string $opt" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 # extra keys a known game is played with (tools/known.json "<exe>#keys"), read by the window layer as DAISY_KEYS
 keys=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower() + "#keys", ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)
 [ -n "$keys" ] && /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" -c "Add :LSEnvironment:DAISY_KEYS string $keys" "$t.app/Contents/Info.plist" >/dev/null 2>&1
