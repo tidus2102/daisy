@@ -107,8 +107,8 @@ COM(IDirect3D8, GetAdapterIdentifier, 4) {
 }
 /* every mode in 32-bit (X8R8G8B8) and 16-bit (R5G6B5) colour; Direct3D 8 lists all formats in one list */
 static const uint16_t MODES8[][2] = {{640,480},{800,600},{1024,768},{1152,864},{1280,720},{1280,768},{1280,800},{1280,960},
-                                     {1280,1024},{1360,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080},{2560,1600},
-                                     {3024,1964},{3024,1986},{3456,2234},{3472,2266}};   /* MacBook Pro screens */
+                                     {1280,1024},{1360,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080},{2560,1600},{2560,1664},{2880,1864},
+                                     {3024,1964},{3024,1986},{3456,2234},{3472,2266}};   /* MacBook Air (M2 on) and MacBook Pro screens */
 #define NM8 (uint32_t)(sizeof MODES8 / sizeof *MODES8)
 COM(IDirect3D8, GetAdapterModeCount, 2) { return 2 * NM8; }
 COM(IDirect3D8, EnumAdapterModes, 4) {
