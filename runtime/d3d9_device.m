@@ -463,8 +463,8 @@ long pe2_drawlog_frame(void) {
     if (v == -2) v = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
     return v;
 }
-/* DAISYShowFPS (defaults write <the app's bundle id> DAISYShowFPS -bool YES, or DAISY_FPS=1): frames a second in
-   the top right corner, over the game, counted twice a second: white with a black outline, readable on any picture */
+/* DAISYShowFPS (defaults write <the app's bundle id> DAISYShowFPS -bool YES, or DAISY_FPS=1): frames a second (the
+   number alone) in the top right corner, over the game, counted twice a second: white with a black outline, readable on any picture */
 static CGImageRef fps_image(NSString *txt, CGFloat scale, CGSize *pt) {
     NSFont *f = [NSFont fontWithName:@"Menlo-Bold" size:16] ?: [NSFont monospacedDigitSystemFontOfSize:16 weight:NSFontWeightBold];
     const CGFloat pad = 3;   /* room for the outline */
@@ -491,7 +491,7 @@ static void fps_overlay(device *d) {
     double now = CACurrentMediaTime(); frames++;
     if (!t0) { t0 = now; return; }
     if (now - t0 < 0.5) return;
-    NSString *txt = [NSString stringWithFormat:@"%.0f fps", frames / (now - t0)]; frames = 0; t0 = now;
+    NSString *txt = [NSString stringWithFormat:@"%.0f", frames / (now - t0)]; frames = 0; t0 = now;   /* the number alone */
     CAMetalLayer *ml = d->layer;
     dispatch_async(dispatch_get_main_queue(), ^{
         CGFloat scale = ml.contentsScale > 0 ? ml.contentsScale : 2; CGSize sz;
